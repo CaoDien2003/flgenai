@@ -8,3 +8,6 @@ __pycache__/
 
 # OS
 .DS_Store
+
+# Run outputs
+tabular/logs/

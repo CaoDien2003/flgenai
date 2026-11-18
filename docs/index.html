@@ -385,24 +385,23 @@ footer .sep{margin:0 8px;opacity:.5}
     <h2><span class="num">03</span> Results</h2>
     <p class="lede">Flower is the FL framework, FedAvg the aggregation rule, in every experiment.</p>
 
-    <h3>Tabular — Bank Customer Churn</h3>
-    <p>10,000 customers, 18 features, ~80% non-churn. The 70% training split is divided into 5 non-IID client shards; the server holds the 30% test split as the target domain. SHAP drives the feedback; a TVAE pre-trained on the full dataset generates the synthetic rows. 30 rounds.</p>
+    <h3>Tabular — Customer Churn</h3>
+    <p>37 features, 16% churn on the server. The server holds 6,000 customers of every kind; five small clients (200–900 rows) each hold only one kind of customer with 2–15% churn, and none holds a single low-transaction customer — 29% of the server's data. The server's set is split into a validation half, which drives the SHAP feedback, and a test half used only for reporting. The TVAE generator is fitted on client data only. 30 rounds, 3 seeds.</p>
     <div class="tablewrap">
       <table>
-        <thead><tr><th>Method</th><th>Accuracy</th><th>Precision</th><th>Recall</th><th>F1-Score</th></tr></thead>
+        <thead><tr><th>Method</th><th>Test accuracy</th></tr></thead>
         <tbody>
-          <tr class="ours"><td>DataGen with Feedback</td><td>0.9280</td><td>0.7770</td><td>0.9067</td><td>0.8369</td></tr>
-          <tr><td>FedAvg without DataGen</td><td>0.8320</td><td>0.6072</td><td>0.4959</td><td>0.5459</td></tr>
-          <tr><td>DataGen without Feedback</td><td>0.8243</td><td>0.5802</td><td>0.4975</td><td>0.5357</td></tr>
-          <tr><td>Centralized Training</td><td>0.8433</td><td>0.4484</td><td>0.6732</td><td>0.5383</td></tr>
+          <tr class="ours"><td>DataGen with Feedback</td><td>0.886</td></tr>
+          <tr><td>DataGen without Feedback</td><td>0.877</td></tr>
+          <tr><td>FedAvg without DataGen</td><td>0.874</td></tr>
         </tbody>
       </table>
     </div>
-    <figcaption><b>Table 1.</b> Our method exceeds even centralized training. The paper attributes this to the distributional mismatch itself: the server's test set differs from the client training data, so the gain reflects adaptation to the target distribution rather than a better fit to the training pool.</figcaption>
+    <figcaption><b>Table 1.</b> Mean of the last 10 rounds on the server's test half. Ours is better on every seed (vs FedAvg +0.012, p &lt; 0.001; vs DataGen +0.010, p = 0.02). The gain is on the customers the clients lack (0.693 → 0.751); random generated rows alone barely help.</figcaption>
 
     <figure>
-      <img src="assets/tabular_distribution.png" alt="Bar chart of the Exited class counts across the server test set and the five client shards, showing uneven, non-IID splits.">
-      <figcaption><b>Figure 1.</b> Label distribution over the shards shipped in this repository — the server test set and clients 1–5 differ in both size and class balance.</figcaption>
+      <img src="assets/tabular_distribution.png" alt="Left: label counts across the server set and the five client shards. Right: share of low-transaction customers, 29% on the server and 0% on every client.">
+      <figcaption><b>Figure 1.</b> The shards shipped in this repository — uneven in size and class balance, and no client holds a low-transaction customer.</figcaption>
     </figure>
 
     <h3>Image — CIFAR-10</h3>
@@ -423,7 +422,7 @@ footer .sep{margin:0 8px;opacity:.5}
     <h3>Running time</h3>
     <p>Training starts as ordinary FL and switches on feedback when accuracy drops between consecutive rounds. The server then picks a small subset of clients — typically the three with the lowest accuracy — and flags a few high-error classes for each.</p>
     <ul class="clean">
-      <li><b>Tabular</b> — feedback ≈ 50 s; ≈ 150 s per client per round; under 50 minutes total for 30 rounds.</li>
+      <li><b>Tabular</b> — SHAP feedback ≤ 25 s per round for 5 clients; a 30-round run (1 server + 5 clients, CPU) takes ≈ 6 min with FedAvg and ≈ 11 min with our method.</li>
       <li><b>CIFAR-10</b> — 200 synthetic images per class (600 total); feedback ≈ 80 s per client; generation up to 900 s. Generation fires in ~16–18 of 50 rounds.</li>
       <li><b>Text</b> — feedback-driven generation in rounds 9, 20, 27, 47, 52, 74, 86; ≈ 2 h for Grad-CAM and ≈ 5 h for 2,500 samples (vs. 1.5 h without feedback). A plain FedAvg round takes ≈ 743 s; FedCOG ≈ 1,260 s.</li>
     </ul>
@@ -443,27 +442,24 @@ footer .sep{margin:0 8px;opacity:.5}
 conda create -n flgenai-tabular python=3.10 -y &amp;&amp; conda activate flgenai-tabular
 pip install -r requirements.txt
 
-python server_tabular.py
-
-python client_tabular.py --client-id client1 --train-csv dataset/7030/train1.csv \
-    --server-address 127.0.0.1:9000 --log-dir logs/exp01">Copy</button></div>
+scripts/run_experiments.sh 3 &quot;1 2 3&quot;
+python scripts/summarize.py">Copy</button></div>
       <pre><span class="c"># Python 3.8–3.11 (torch 2.2.2 has no 3.12 wheel)</span>
 cd tabular
 conda create -n flgenai-tabular python=3.10 -y &amp;&amp; conda activate flgenai-tabular
 pip install -r requirements.txt
 
-<span class="c"># terminal 1 — server, listens on 0.0.0.0:9000</span>
-<span class="p">python</span> server_tabular.py
+<span class="c"># FedAvg, DataGen and Ours for seeds 1-3 (1 server + 5 clients per run)</span>
+scripts/run_experiments.sh 3 "1 2 3"
 
-<span class="c"># terminal 2..n — one process per client shard</span>
-<span class="p">python</span> client_tabular.py --client-id client1 --train-csv dataset/7030/train1.csv \
-    --server-address 127.0.0.1:9000 --log-dir logs/exp01</pre>
+<span class="c"># test accuracy per seed, mean, paired t-test</span>
+<span class="p">python</span> scripts/summarize.py</pre>
     </div>
     <ul class="clean">
       <li>Model: an MLP of five linear layers (input→64→64→32→16→1) shared by server and clients.</li>
-      <li>Feedback fires on plateau (<code class="inl">plateau_window</code>, <code class="inl">plateau_delta</code>) after <code class="inl">min_feedback_round</code>; features below <code class="inl">shap_threshold</code> are masked to NaN before being sent.</li>
-      <li>Clients restore masked features with a locally fitted TVAE, then keep only sampled rows above <code class="inl">cosine_sim_threshold</code>.</li>
-      <li>Alongside the masked entries the server also sends the matching rows of <em>its own test set</em> as a <code class="inl">reference</code> payload, used to fill in the masked values. No client data is shared — but this goes further than the paper's summaries-only description, so review it before deploying on sensitive target data.</li>
+      <li>The server splits its set into a validation half (feedback and plateau detection) and a test half (reporting only, never sent).</li>
+      <li>Feedback fires on a validation plateau (<code class="inl">plateau_window</code>, <code class="inl">plateau_delta</code>) after <code class="inl">min_feedback_round</code>: validation rows with only the SHAP key features kept (|SHAP| ≥ <code class="inl">shap_threshold</code>, at most <code class="inl">top_k_features</code>), the rest masked to NaN, plus the label.</li>
+      <li>Clients never train on the feedback: they sample their TVAE (fitted on client data only) in the feedback's label ratio and keep, for each feedback row, the generated rows most similar on its kept features (<code class="inl">--gen-ratio</code> × local size per round).</li>
       <li>Everything a run produces lands under one <code class="inl">--log-dir</code>: per-round metrics, timings, feedback JSON, and client logs.</li>
     </ul>
 
@@ -495,16 +491,16 @@ pip install -r requirements.txt
       <table>
         <thead><tr><th>Shard</th><th>Tabular (rows)</th><th>Text (rows)</th></tr></thead>
         <tbody>
-          <tr><td>Server test set</td><td>3,000</td><td>10,979</td></tr>
-          <tr><td>Client 1</td><td>1,050</td><td>48,740</td></tr>
-          <tr><td>Client 2</td><td>2,100</td><td>69,641</td></tr>
-          <tr><td>Client 3</td><td>700</td><td>31,426</td></tr>
-          <tr><td>Client 4</td><td>2,800</td><td>28,196</td></tr>
-          <tr><td>Client 5</td><td>350</td><td>20,517</td></tr>
+          <tr><td>Server set</td><td>6,000</td><td>10,979</td></tr>
+          <tr><td>Client 1</td><td>900</td><td>48,740</td></tr>
+          <tr><td>Client 2</td><td>500</td><td>69,641</td></tr>
+          <tr><td>Client 3</td><td>400</td><td>31,426</td></tr>
+          <tr><td>Client 4</td><td>500</td><td>28,196</td></tr>
+          <tr><td>Client 5</td><td>200</td><td>20,517</td></tr>
         </tbody>
       </table>
     </div>
-    <figcaption>Tabular shards use a 70/30 split of the Bank Customer Churn dataset (19 features + <code class="inl">Exited</code>); text shards carry 42 news categories each with a different dominant set.</figcaption>
+    <figcaption>Tabular shards have 37 features + <code class="inl">Exited</code>; each client holds one kind of customer and none holds a low-transaction customer. Text shards carry 42 news categories each with a different dominant set.</figcaption>
   </div>
 </section>
 

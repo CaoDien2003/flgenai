@@ -55,10 +55,12 @@ Feedback is not produced every round. It is triggered once enough rounds have pa
 │   ├── index.html
 │   └── assets/
 ├── tabular/                  # SHAP feedback + TVAE generation
-│   ├── server_tabular.py     # FedAvg, evaluation, plateau detection, SHAP feedback
-│   ├── client_tabular.py     # local training, feature restore, TVAE sampling + filtering
-│   ├── dataset/7030/         # server test set + 5 non-IID client shards
-│   ├── tvae_gen.pkl          # pre-trained TVAE generator
+│   ├── server_tabular.py     # FedAvg, validation/test split, plateau detection, SHAP feedback
+│   ├── client_tabular.py     # local training, feedback-guided TVAE sampling + selection
+│   ├── dataset/server/       # server set (validation + test halves)
+│   ├── dataset/client/       # 5 non-IID client shards
+│   ├── models/               # TVAE generators fitted on client data only
+│   ├── scripts/              # run, summarize, rebuild data / generators
 │   └── README.md             # full setup, config and troubleshooting guide
 └── text/                     # Grad-CAM feedback + Gemma generation
     ├── server_textdata.py    # FedAvg, Grad-CAM token attribution, checkpoints
@@ -71,22 +73,20 @@ Feedback is not produced every round. It is triggered once enough rounds have pa
 
 ## Quickstart
 
-### Tabular — Bank Customer Churn
+### Tabular — Customer Churn
 
 ```bash
 cd tabular
 conda create -n flgenai-tabular python=3.10 -y && conda activate flgenai-tabular
 pip install -r requirements.txt
 
-# terminal 1 — server (listens on 0.0.0.0:9000)
-python server_tabular.py
-
-# terminal 2..n — one process per client shard
-python client_tabular.py --client-id client1 --train-csv dataset/7030/train1.csv \
-    --server-address 127.0.0.1:9000 --log-dir logs/exp01
+scripts/run_experiments.sh 3 "1 2 3"   # FedAvg, DataGen and Ours, seeds 1-3
+python scripts/summarize.py            # test accuracy table + paired t-test
 ```
 
-Requires Python 3.8–3.11 — `torch==2.2.2` has no wheel for 3.12. Use the same `--log-dir` on server and clients so one run's artefacts land together. See [`tabular/README.md`](tabular/README.md) for every config key, the log layout, and troubleshooting (SDV pickle version, numpy BitGenerator, WSL2 OOM).
+Or by hand: `python server_tabular.py --mode ours --log-dir logs/ours_s1` in one terminal and
+`python client_tabular.py --client-id client1 --train-csv dataset/client/train1.csv --log-dir logs/ours_s1` once per
+client shard. Requires Python 3.8–3.11 — `torch==2.2.2` has no wheel for 3.12. See [`tabular/README.md`](tabular/README.md) for every option, the log layout, and troubleshooting.
 
 ### Text — News Category
 
@@ -104,16 +104,23 @@ Before the first run, set the paths at the top of both scripts — `TEST_CSV` in
 
 ## Results
 
-### Tabular — Bank Customer Churn, 30 rounds
+### Tabular — Customer Churn, 30 rounds
 
-| Method | Accuracy | Precision | Recall | F1-Score |
-| --- | ---: | ---: | ---: | ---: |
-| **DataGen with Feedback (ours)** | **0.9280** | **0.7770** | **0.9067** | **0.8369** |
-| FedAvg without DataGen | 0.8320 | 0.6072 | 0.4959 | 0.5459 |
-| DataGen without Feedback | 0.8243 | 0.5802 | 0.4975 | 0.5357 |
-| Centralized Training | 0.8433 | 0.4484 | 0.6732 | 0.5383 |
+Test accuracy on the server's held-out test half (mean of the last 10 rounds, 3 seeds). The server's validation half
+drives feedback; the test half is never used for a decision or sent. The generator is fitted on client data only.
 
-Our method exceeds even centralized training. The paper attributes this to the distributional mismatch itself: the server's test set differs from the client training data, so the gain reflects adaptation to the target distribution rather than a better fit to the training pool.
+| Method | Test accuracy |
+| --- | ---: |
+| **DataGen with Feedback (ours)** | **0.886** |
+| DataGen without Feedback | 0.877 |
+| FedAvg without DataGen | 0.874 |
+
+Ours is better than both baselines on every seed (vs FedAvg +0.012, p < 0.001; vs DataGen +0.010, p = 0.02). The gain
+is on the customers the clients lack (0.693 → 0.751 test accuracy); random generated rows alone barely help.
+
+<p align="center">
+  <img src="tabular/assets/results_accuracy.png" width="900" alt="Tabular test accuracy per round and per customer group for FedAvg, DataGen and Ours.">
+</p>
 
 ### Image — CIFAR-10, 50 rounds
 
@@ -131,7 +138,7 @@ Baselines plateau near **0.6**; feedback-guided generation reaches ≈ **0.8** (
 
 | Track | Feedback cost | Generation cost | Notes |
 | --- | --- | --- | --- |
-| Tabular | ≈ 50 s | — | ≈ 150 s per client per round; < 50 min for 30 rounds |
+| Tabular | ≤ 25 s per round (5 clients) | — | 30-round run (1 server + 5 clients, CPU): ≈ 6 min FedAvg, ≈ 11 min ours |
 | CIFAR-10 | ≈ 80 s / client | up to 900 s | 200 images per class; generation fires in ~16–18 of 50 rounds |
 | Text | ≈ 2 h (Grad-CAM) | ≈ 5 h / 2,500 samples | vs. 1.5 h without feedback; FedAvg round ≈ 743 s, FedCOG ≈ 1,260 s |
 
@@ -143,19 +150,21 @@ Both tracks ship pre-split non-IID shards — one server test set (the target do
 
 | Shard | Tabular (rows) | Text (rows) |
 | --- | ---: | ---: |
-| Server test set | 3,000 | 10,979 |
-| Client 1 | 1,050 | 48,740 |
-| Client 2 | 2,100 | 69,641 |
-| Client 3 | 700 | 31,426 |
-| Client 4 | 2,800 | 28,196 |
-| Client 5 | 350 | 20,517 |
+| Server set | 6,000 | 10,979 |
+| Client 1 | 900 | 48,740 |
+| Client 2 | 500 | 69,641 |
+| Client 3 | 400 | 31,426 |
+| Client 4 | 500 | 28,196 |
+| Client 5 | 200 | 20,517 |
 
-Tabular shards come from a 70/30 split of the [Bank Customer Churn](https://www.kaggle.com/datasets/radheshyamkollipara/bank-customer-churn/) dataset (19 features + the `Exited` label). Text shards come from the [News Category](https://www.kaggle.com/datasets/rmisra/news-category-dataset) dataset, Dirichlet-partitioned with β = 0.05 so each shard has a different set of dominant categories across the 42 classes.
+Tabular shards have 37 features + the `Exited` label. The server holds every kind of customer (16.1 % churn); each
+client holds only one kind (very active / under 45 / high income / women / very little data) with 2–15 % churn, and
+no client holds a single low-transaction customer, 29 % of the server's data. Text shards come from the [News Category](https://www.kaggle.com/datasets/rmisra/news-category-dataset) dataset, Dirichlet-partitioned with β = 0.05 so each shard has a different set of dominant categories across the 42 classes.
 
 <p align="center">
-  <img src="docs/assets/tabular_distribution.png" width="620" alt="Bar chart of Exited class counts across the server test set and the five tabular client shards.">
+  <img src="docs/assets/tabular_distribution.png" width="760" alt="Left: label counts across the server set and the five tabular client shards. Right: share of low-transaction customers, 29 % on the server and 0 % on every client.">
   <br>
-  <sub>Label distribution across the tabular shards — uneven in both size and class balance.</sub>
+  <sub>Tabular shards — uneven in size and class balance, and missing a whole kind of customer.</sub>
 </p>
 
 ---
@@ -164,7 +173,10 @@ Tabular shards come from a 70/30 split of the [Bank Customer Churn](https://www.
 
 - **No client data is shared.** Clients exchange only model weights; their local data never leaves them, and synthetic data is generated locally.
 - **Feedback is an abstraction, not a sample** — masked SHAP features (tabular) or salient token–position pairs (text), where positions are coarse (`beginning` / `middle` / `end`).
-- **One caveat in the tabular implementation:** next to the masked SHAP entries, `server_tabular.py` also sends the matching rows of *the server's own test set* as a `reference` payload, which the client uses to fill in the masked values. That is server-side target-domain data, not client data — but it goes further than the summaries-only description in the paper, so review it before running against a sensitive target set.
+- **Tabular: the server's data never leaves as raw rows.** The only server information a client receives is the
+  feedback — validation rows with only the SHAP key features kept (at most 10 of 37, the rest hidden) and their label.
+  Clients never train on it; they only use it to choose generated rows. The generator is fitted on client data only,
+  and the server's test half is never used for a decision or sent.
 
 The paper notes differential privacy as future work for putting quantifiable guarantees on the feedback signal.
 
