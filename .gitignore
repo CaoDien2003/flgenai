@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# IDE / editor settings
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+
+# Run outputs
+tabular/logs/
