@@ -45,7 +45,7 @@ Feedback is not produced every round. It is triggered once enough rounds have pa
 | --- | --- | --- | --- | --- |
 | [`tabular/`](tabular/) | SHAP | TVAE (SDV) | 5-layer MLP | ✅ included |
 | [`text/`](text/) | Grad-CAM over tokens | Gemma-2B-it | DistilBERT | ✅ included |
-| Image (CIFAR-10) | Grad-CAM | Diffusion (DDPM) | ResNet-18 | ❌ not in this repo |
+| [`image/`](image/) | Grad-CAM | Diffusion (DDPM) | ResNet-18 | ✅ included |
 
 > The CIFAR-10 experiment from Section 3.2 of the paper is reported in the results below but its code is not part of this repository.
 
