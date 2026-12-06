@@ -12,9 +12,6 @@ from transformers import (
     DistilBertForSequenceClassification,
 )
 
-# label space
-# Fixed, sorted list -> every client and the server use identical ids even if a
-# local CSV (or a subsample of it) misses some categories.
 LABELS: List[str] = [
     "ARTS", "ARTS & CULTURE", "BLACK VOICES", "BUSINESS", "COLLEGE", "COMEDY",
     "CRIME", "CULTURE & ARTS", "DIVORCE", "EDUCATION", "ENTERTAINMENT",
@@ -125,12 +122,6 @@ def predict_texts(model, tokenizer, texts: Sequence[str], device) -> np.ndarray:
 
 # Algorithm 1, line 9: trustworthy model
 def select_trustworthy(probs_stack: np.ndarray, gold: np.ndarray) -> np.ndarray:
-    """probs_stack: (M, N, C) – model 0 is the global model, 1.. are locals.
-
-    For every sample returns the index of the model that predicts the true label
-    and has the highest probability for it; -1 if no model is correct
-    (such samples get no feedback). Ties -> lowest index (global first).
-    """
     M, N, _ = probs_stack.shape
     preds   = probs_stack.argmax(-1)                       # (M, N)
     p_true  = probs_stack[:, np.arange(N), gold]           # (M, N)
@@ -140,10 +131,6 @@ def select_trustworthy(probs_stack: np.ndarray, gold: np.ndarray) -> np.ndarray:
     return best
 
 
-# Grad-CAM over tokens
-# Small English stop-word list (no NLTK dependency). Stop-words and pure
-# punctuation are removed from the *candidates* only; they still count for the
-# word positions so that positions refer to the real sentence.
 STOPWORDS = set("""
 a about above after again against all am an and any are as at be because been
 before being below between both but by can could did do does doing down during
@@ -158,7 +145,6 @@ which while who whom why will with would you your yours yourself yourselves
 
 
 def norm_word(w: str) -> str:
-    """lower-case + strip accents (matches distilbert-base-uncased)."""
     w = unicodedata.normalize("NFD", w.lower())
     return "".join(ch for ch in w if unicodedata.category(ch) != "Mn")
 
@@ -171,17 +157,7 @@ def position_bucket(i: int, n: int) -> str:
 def words_from_cam(text: str, offsets, word_ids, cam: np.ndarray,
                    top_k: int = 5, agg: str = "sum",
                    drop_stopwords: bool = True) -> Dict:
-    """Aggregate token-level Grad-CAM scores to whole words.
-
-    offsets / word_ids : from a fast tokenizer for this single text
-                         (special tokens and padding have word_id None and are
-                         ignored).
-    agg                : 'sum' (default) or 'max' over the WordPiece pieces.
-    Returns {"n_words": n, "tokens": [{word, index, position, score}, ...]}
-    where index is the 0-based word index among the alphanumeric words of the
-    *unpadded, truncated* sentence and position is beginning/middle/end.
-    """
-    spans: Dict[int, List[int]] = {}
+ spans: Dict[int, List[int]] = {}
     score: Dict[int, float]     = {}
     for t, wid in enumerate(word_ids):
         if wid is None:                       # [CLS] / [SEP] / [PAD]
@@ -219,15 +195,6 @@ def words_from_cam(text: str, offsets, word_ids, cam: np.ndarray,
 
 
 def gradcam_batch(model, input_ids, attention_mask, targets, layer: int = -2):
-    """Grad-CAM for a batch of sequences, w.r.t. class `targets`.
-
-    A      = hidden states (seq_len x hidden) after transformer layer `layer`
-             (hidden_states[0] = embeddings, [-1] = last layer output)
-    alpha_c = mean over the real (unpadded) tokens of d logit_y / d A_t,c
-    cam_t   = ReLU(sum_c alpha_c * A_t,c)
-    Samples in a batch are independent (eval mode), so summing the target
-    logits before differentiation gives per-sample gradients.
-    """
     model.eval()
     with torch.enable_grad():
         out = model(input_ids, attention_mask=attention_mask,
@@ -262,8 +229,7 @@ def gradcam_words(model, tokenizer, texts: Sequence[str], targets: Sequence[int]
 
 # validation helpers used by the client (paper §3.3)
 def contains_all_words(text: str, words: Sequence[str]) -> bool:
-    """case-insensitive whole-word match for every important token."""
-    t = norm_word(text)
+   t = norm_word(text)
     return all(re.search(r"(?<![0-9a-z])" + re.escape(norm_word(w)) +
                          r"(?![0-9a-z])", t) for w in words)
 
@@ -272,12 +238,7 @@ def dedup_key(text: str) -> str:
     return re.sub(r"\s+", " ", norm_word(text)).strip()
 
 
-MODEL_ID = "google/gemma-2b-it"   # generator G of Algorithm 2 (Section 3.3)
-
-# Generator G (Algorithm 2 line 7)
-# Predefined prompt templates (Section 3.3 i). The feedback version embeds every
-# important token and its position in the server sentence; the no-feedback baseline
-# only names the category.
+MODEL_ID = "google/gemma-2b-it"
 POS_TEXT = {"beginning": "near the beginning", "middle": "in the middle",
             "end": "near the end"}
 PROMPT_FEEDBACK = (
@@ -300,7 +261,6 @@ def build_prompt(fb: Dict[str, Any] = None, label_name: str = None) -> str:
 
 
 def clean_generation(txt: str) -> str:
-    """Strip chat/markdown artefacts and join headline + description into one line."""
     txt = re.sub(r"\*+|#+|`+", " ", txt)
     txt = re.sub(r"(?im)^\s*(headline|title|short description|description)\s*:\s*", "", txt)
     txt = " ".join(l.strip().strip("\"'") for l in txt.splitlines() if l.strip())
