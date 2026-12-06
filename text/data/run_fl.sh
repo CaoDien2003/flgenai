@@ -5,6 +5,8 @@
 #   ROUNDS=50 MAX_STEPS=300 ./run_fl.sh
 #   SERVER_ARGS="--eval_locals always" CLIENT_ARGS="--unguided" ./run_fl.sh
 #
+# Stop everything with ./stop_fl.sh. Follow the logs with:
+#   tail -f ~/kt/split_noniid/logs/server_latest.log ~/kt/split_noniid/logs/clients_latest.log
 set -euo pipefail
 
 KT="$HOME/kt"

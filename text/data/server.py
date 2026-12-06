@@ -1,10 +1,12 @@
 import os, sys
-try:
+try:                                           # flush every line, also when stdout is redirected (nohup > log)
     sys.stdout.reconfigure(line_buffering=True)
     sys.stderr.reconfigure(line_buffering=True)
 except Exception:
     pass
 
+# Old flwr (protoc < 3.19 generated code) + new protobuf: use the pure-Python parser.
+# MUST be set BEFORE importing flwr or anything else that imports protobuf.
 try:
     import google.protobuf as _pb
     _v = tuple(int(x) for x in _pb.__version__.split(".")[:2])
@@ -27,9 +29,12 @@ except ImportError:      # flwr < 1.0
     from flwr.common import parameters_to_weights as parameters_to_ndarrays
     from flwr.common import weights_to_parameters as ndarrays_to_parameters
 
+# Fix "0 results and N failures": flwr 0.19 cannot serialise a non-empty config with protobuf >= 4.x.
 import flwr_compat
 print("[Server]", flwr_compat.apply())
 
+# Privately installed libraries (pip3 install --target ~/kt/pylibs transformers). Appended, not inserted,
+# so the packages already present on the server keep priority.
 _PRIV = os.path.expanduser("~/kt/pylibs")
 if os.path.isdir(_PRIV) and _PRIV not in sys.path:
     sys.path.append(_PRIV)
@@ -38,7 +43,7 @@ os.environ.setdefault("USE_TF", "0")
 
 from transformers import AutoTokenizer, DistilBertForSequenceClassification
 
-# config
+# ───────────────────────── CONFIG ─────────────────────────
 ap = argparse.ArgumentParser()
 ap.add_argument("--root", default=os.path.expanduser("~/kt/split_noniid"),
                 help="folder with test.csv + label2id.json; every output (ckpt, history, metrics, feedback) goes here")
@@ -76,14 +81,14 @@ ARGS = ap.parse_args()
 ROOT            = os.path.expanduser(ARGS.root)
 CKPT_DIR        = f"{ROOT}/server_ckpt"
 FB_LOG_DIR      = f"{ROOT}/server_feedback"
-METRIC_DIR      = f"{ROOT}/metrics"
-TEST_CSV        = f"{ROOT}/test.csv"
-LABEL_MAP_PATH  = f"{ROOT}/label2id.json"
+METRIC_DIR      = f"{ROOT}/metrics"          # per-class report of W_g every round
+TEST_CSV        = f"{ROOT}/test.csv"        # columns: text, label (label name)
+LABEL_MAP_PATH  = f"{ROOT}/label2id.json"   # the SAME file the clients use
 SERVER_ADDRESS  = ARGS.address
 NUM_ROUNDS      = ARGS.rounds
 NUM_CLIENTS     = ARGS.n_clients
 BASE_MODEL      = ARGS.base_model
-BEST_DIR        = f"{ROOT}/server_model/best"
+BEST_DIR        = f"{ROOT}/server_model/best"   # the best global model as a normal Hugging Face folder
 
 USE_FEEDBACK    = not ARGS.unguided
 MIN_ROUND       = ARGS.min_round
@@ -97,8 +102,8 @@ TOP_K_TOKENS    = ARGS.top_k_tokens
 MIN_CLASS_SUPPORT = 10
 MAX_LEN         = 64
 EVAL_BS         = 128
-KEEP_CKPTS      = 3
-MAX_EMPTY_ROUNDS = 3
+KEEP_CKPTS      = 3         # a checkpoint is ~270MB: keep only the newest ones
+MAX_EMPTY_ROUNDS = 3        # stop instead of burning rounds when no client result arrives
 
 os.makedirs(CKPT_DIR, exist_ok=True)
 os.makedirs(FB_LOG_DIR, exist_ok=True)
@@ -109,19 +114,19 @@ STOP = set("""the and for with that this from have has had was were are been wil
 after before than then them they their there here what when where which while who whom whose your you our out not
 but its it's his her she him he can may might must just more most some such only own same too very also say says
 said new""".split())
-try:
+try:                                    # the much larger list of text_common ("how", "these", "between", ...)
     from text_common import STOPWORDS as _TC_STOP
     STOP |= set(_TC_STOP)
 except Exception:
     pass
 STOP |= set("give get got make made always again begin even every many much ever still really".split())
 
-# model
+# ───────────────────────── DATA / MODEL ─────────────────────────
 with open(LABEL_MAP_PATH, encoding="utf-8") as f:
     label2id = json.load(f)
 NUM_LABELS = len(label2id)
 
-class DistilBertClassifier(nn.Module):
+class DistilBertClassifier(nn.Module):              # MUST be identical to the client (same parameter names)
     def __init__(self, num_labels):
         super().__init__()
         self.model = DistilBertForSequenceClassification.from_pretrained(BASE_MODEL, num_labels=num_labels)
@@ -189,7 +194,7 @@ def per_class_report(probs: np.ndarray) -> pd.DataFrame:
                          "support": n, "precision": p.round(4), "recall": r.round(4), "f1": f.round(4),
                          "n_predicted": np.bincount(pred, minlength=NUM_LABELS)})
 
-
+# ───────────────────────── Grad-CAM for text ─────────────────────────
 def gradcam_words(text: str, label: int):
     """Grad-CAM on the hidden state of the second-to-last transformer layer.
     (DistilBERT feeds only the [CLS] token of the last layer to the classifier, so the gradient w.r.t. the other
@@ -230,7 +235,7 @@ def gradcam_words(text: str, label: int):
     cands = sorted(best.values(), key=lambda x: -x[2])
     return cands[:TOP_K_TOKENS]
 
-#checkpoint
+# ───────────────────────── Checkpoint ─────────────────────────
 def _round_of(path: str) -> int:
     return int(os.path.basename(path).split("_")[1].split(".")[0])
 
@@ -296,7 +301,7 @@ def fatal(msg: str):
     sys.stdout.flush()
     os._exit(1)
 
-
+# ───────────────────────── Strategy ─────────────────────────
 class FeedbackFedAvg(fl.server.strategy.FedAvg):
     def __init__(self, start_round=0, hist=None, **kw):
         super().__init__(**kw)
@@ -354,7 +359,8 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
                 fatal("no client produced a result for several rounds; check clients.log and the failures above")
             return params, metrics
         self.empty_rounds = 0
-
+        # flwr 0.19 FedAvg returns float64 arrays: 2x the size of the float32 model (536 MB per client per round,
+        # ~1 MB under the 512 MiB gRPC message limit, 835 MB checkpoints). Cast back to the model's dtypes.
         params = ndarrays_to_parameters([w.astype(d, copy=False)
                                          for w, d in zip(parameters_to_ndarrays(params), MODEL_DTYPES)])
 
@@ -387,6 +393,9 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
         cooled   = g_round - self.last_trigger >= COOLDOWN
         trigger  = enough and (overfit or plateau) and cooled                   # line 2
 
+        # lines 3-5: probabilities of every W_i^l on D^t. The trigger needs only W_g, so with --eval_locals trigger
+        # (default) the local models are evaluated only when Algorithm 1 actually runs: on a 32k test set this
+        # saves ~25 s per client per round.
         names, shown, weights, probs = ["global"], ["global"], {"global": gw}, [g_probs]
         train_loss = {}
         need_locals = ARGS.eval_locals == "always" or (trigger and USE_FEEDBACK)
@@ -402,6 +411,7 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
         client_sc  = {shown[i]: scores(P[i]) for i in range(1, len(names))} if need_locals else {}
         client_acc = {k: round(v["accuracy"], 4) for k, v in client_sc.items()}
         client_f1  = {k: round(v["f1_macro"], 4) for k, v in client_sc.items()}
+        # what every client reported about its own round (time, data, synthetic samples)
         client_stats = {}
         for proxy, fit_res in results:
             m = getattr(fit_res, "metrics", None) or {}
@@ -437,7 +447,7 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
                    os.path.join(CKPT_DIR, f"round_{g_round}.pt"), pickle_protocol=4)
         prune_ckpts()
         if DEVICE.type == "cuda":
-            torch.cuda.empty_cache()
+            torch.cuda.empty_cache()        # leave VRAM to the clients' Gemma (same GPU)
         return params, metrics
 
     def _clients_overfit(self, results, loss) -> bool:
@@ -456,6 +466,7 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
         chosen = sorted(client_idx, key=cacc.get)[:LOWEST_K_CLIENTS]
         print("[Server] feedback goes to the lowest-accuracy clients:", [shown[i] for i in chosen])
 
+        # lines 7-11: the "trusted" model of a sample = the one that predicts the label correctly with the
         # highest probability
         correct  = P.argmax(2) == TEST_Y[None, :]                  # (M, N)
         conf_y   = np.where(correct, P[:, ar, TEST_Y], -1.0)       # (M, N)
@@ -466,6 +477,7 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
             has_good = np.ones_like(has_good)
         cls_cnt  = np.bincount(TEST_Y, minlength=NUM_LABELS)
 
+        # lines 12-21: per client, in the classes with the highest error rate, the samples it mispredicts with
         # the highest confidence
         plan = []                                                  # (client_idx, cls, sample_idx, wrong_conf)
         for ci in chosen:
@@ -473,9 +485,11 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
             wrong = pred != TEST_Y
             n_err = np.bincount(TEST_Y[wrong], minlength=NUM_LABELS)
             err   = n_err / np.maximum(cls_cnt, 1)
-
+            # Rank by the NUMBER of mispredicted test samples (default): HEALTHY LIVING alone holds ~750 errors
+            # (12% of D^t), TASTE ~70. Ranking by the error RATE sent c0 TASTE feedback in all 5 triggers.
             rank  = n_err if ARGS.class_rank == "count" else err
-
+            # Only classes that can actually yield feedback count: line 9 needs at least one model that predicts
+            # the sample correctly, so a class that NO model has learned yet cannot be explained to the client.
             usable = lambda c: bool(np.any(wrong & (TEST_Y == c) & has_good))
             order = [c for c in np.argsort(-rank) if cls_cnt[c] >= MIN_CLASS_SUPPORT and err[c] > 0 and usable(c)]
             skipped = [int(c) for c in np.argsort(-rank)[:TOP_CLASSES]
@@ -506,7 +520,7 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
         total = 0
         for ci in chosen:
             if fb[ci]:
-                self.pending[names[ci]] = json.dumps(fb[ci])
+                self.pending[names[ci]] = json.dumps(fb[ci])       # line 21
                 total += sum(len(v) for v in fb[ci].values())
         with open(os.path.join(FB_LOG_DIR, f"feedback_round_{g_round}.json"), "w") as f:
             json.dump({shown[ci]: fb[ci] for ci in chosen}, f, indent=2)
@@ -524,6 +538,7 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
             loss  = float(-np.log(probs[np.arange(N_TEST), TEST_Y] + 1e-12).mean())
         return loss, {"accuracy": acc}
 
+# ───────────────────────── MAIN ─────────────────────────
 if __name__ == "__main__":
     ck = load_latest_ckpt()
     if ck:
@@ -541,6 +556,7 @@ if __name__ == "__main__":
         kw.update(fraction_eval=0.0, min_eval_clients=0)
     strategy = FeedbackFedAvg(**kw)
 
+    # NUM_ROUNDS = TOTAL number of rounds. If server_ckpt already has a checkpoint only the rest is run.
     remaining = NUM_ROUNDS - start
     if remaining <= 0:
         raise SystemExit(f"[Server] already ran {start}/{NUM_ROUNDS} rounds. "
