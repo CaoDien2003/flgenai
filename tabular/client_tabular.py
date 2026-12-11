@@ -1,20 +1,22 @@
-# === IMPORTS ===
 """Federated client for the tabular churn task (PyTorch + SDV TVAE).
 
 --mode fedavg : train on the local shard only.
---mode gen    : local shard + random TVAE rows every round ("DataGen without feedback"), 10 % of the local size.
---mode ours   : local shard only while the server sends no feedback (the model is still improving); in a round
-                that carries feedback: sample the generator in the feedback's label ratio, keep for every feedback
-                row the generated rows of the same label most cosine-similar on its SHAP-kept features, and train
-                on the local shard + those rows (50 % of the local size). The feedback rows are never trained on.
+--mode gen    : local shard + TVAE rows of the local minority label every round ("DataGen without feedback"),
+                10 % of the local size.
+--mode ours   : Algorithm 2 of the paper. Local shard only while the server sends no feedback; in a round that
+                carries feedback, generate N = --gen-ratio x local size rows from it and train on local + generated.
+                For each feedback element (x_bar: the top-k feature values, p: their columns, y: the label), taken in
+                turn until N rows exist:
+                  1. noisy input x_hat: the generator decodes Gaussian noise for label y (TVAE samples of label y);
+                     among them the one closest to x_bar on the columns p, i.e. the generator output conditioned on
+                     the injected features;
+                  2. x_bar is written into x_hat at its columns p;
+                  3. the row, labelled y, is added to the generated data.
+                SDV's fitted TVAE keeps only its decoder, so x_hat cannot be re-encoded after the overwrite; drawing
+                the closest decoded sample first and then overwriting is the equivalent the library allows.
+                The feedback rows themselves are never trained on.
 
-The default --gen-ratio of each mode is the one with the best server validation accuracy in a 10-100 % sweep.
-
-Each round trains on the local shard plus that round's extra rows; extra rows do not pile up across rounds.
-
---gen-labels cond : sample the generator by label (gen: the local minority label, ours: the feedback labels).
---select topk     : every feedback row gets an equal quota of its most similar generated rows instead of the
-                    first rows that pass the filter.
+Each round trains on the local shard plus that round's generated rows; generated rows do not pile up across rounds.
 
     python client_tabular.py --client-id client1 --train-csv dataset/client/train1.csv --mode ours
 """
@@ -34,9 +36,6 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from sdv.metadata import SingleTableMetadata
-from sdv.single_table import TVAESynthesizer
-from sklearn.metrics.pairwise import cosine_similarity
 from torch.utils.data import DataLoader, TensorDataset
 
 warnings.filterwarnings("ignore")
@@ -50,26 +49,11 @@ parser.add_argument("--log-dir", default="logs/exp")
 parser.add_argument("--gen-model", default="models/tvae_gen.pkl")
 parser.add_argument("--epochs", type=int, default=50)
 parser.add_argument("--seed", type=int, default=1)
-parser.add_argument("--restored", action="store_true",
-                    help="Also train on the feedback rows with their masked features restored by the generator "
-                         "(off by default: feedback only steers which generated rows are kept)")
-parser.add_argument("--filter", choices=["orig", "masked", "masked_real"], default="masked",
-                    help="orig = original cosine filter against the TVAE-restored rows (all columns); "
-                         "masked = cosine on the SHAP-kept real features only, same label required; "
-                         "masked_real = masked + keep only rows as close to the real local data as real rows are")
-parser.add_argument("--gen-labels", choices=["random", "cond"], default="cond",
-                    help="random = sample the generator unconditionally (original); cond = sample by label: "
-                         "gen mode draws the local minority label, ours mode draws the feedback labels")
-parser.add_argument("--select", choices=["first", "topk"], default="topk",
-                    help="first = keep the first rows that pass the filter (original); topk = give every feedback row "
-                         "an equal quota of its most similar generated rows")
 parser.add_argument("--gen-ratio", type=float, default=None,
-                    help="Synthetic rows added per round = ratio x local size (default: 0.5 for ours, 0.1 for gen)")
+                    help="Generated rows per round = ratio x local size (default: 1.0 for ours, 0.1 for gen)")
 args = parser.parse_args()
 if args.gen_ratio is None:
-    args.gen_ratio = 0.5 if args.mode == "ours" else 0.1
-if args.select == "topk" and args.filter == "orig":
-    parser.error("--select topk compares kept features only; use --filter masked or masked_real")
+    args.gen_ratio = 1.0 if args.mode == "ours" else 0.1
 
 # === CONFIGURATION ===
 CONFIG = {
@@ -80,14 +64,8 @@ CONFIG = {
     "gen_model_path": args.gen_model,
     "epoch": args.epochs,  # Number of local training epochs per round
     "batch_size": 32,
-    "gen_multiplier": 3.0,  # Candidates per generation attempt = multiplier x local size
-    "cosine_sim_threshold": 0.9,
-    "gen_multiplier_fixed": args.gen_ratio,  # Synthetic rows per round = ratio x local size
-    "max_gen_attempts": 10,
-    "filter": args.filter,
-    "use_restored": args.restored,
-    "gen_labels": args.gen_labels,
-    "select": args.select,
+    "gen_ratio": args.gen_ratio,       # Generated rows per round = ratio x local size
+    "candidates_per_row": 3,           # decoded samples drawn per generated row (ours)
 }
 torch.manual_seed(args.seed)
 np.random.seed(args.seed)
@@ -102,7 +80,7 @@ logging.info(f"CONFIG: {CONFIG}")
 
 # === LOAD LOCAL TRAINING DATA ===
 df = pd.read_csv(CONFIG["train_csv_path"])
-X = df.drop(columns=["Exited"])
+FEATURES = [c for c in df.columns if c != "Exited"]
 
 
 # === MODEL DEFINITION ===
@@ -148,147 +126,43 @@ def load_generator(path):
         np_pickle.__bit_generator_ctor, np_pickle.__randomstate_ctor, np_pickle.__generator_ctor = saved
 
 
-# === GENERATORS (only the modes that use them) ===
 tvae_gen = load_generator(CONFIG["gen_model_path"]) if args.mode in ("gen", "ours") else None
-tvae_restore = None
-NEEDS_RESTORE = args.mode == "ours" and (args.restored or args.filter == "orig")
-if NEEDS_RESTORE:  # the restored rows are only used for training or by the original filter
-    metadata_restore = SingleTableMetadata()
-    metadata_restore.detect_from_dataframe(df)
-    tvae_restore = TVAESynthesizer(metadata_restore)
-    tvae_restore.fit(df)  # Restores the features the server masked out
 
 
-# === COSINE SIMILARITY FILTERING FUNCTION (unchanged) ===
-def match_by_masked_features(gen_df, fb_df, cosine_threshold):
-    matched_rows = []
-    for _, row in fb_df.iterrows():
-        mask = ~row.isna()
-        if mask.sum() == 0:
-            continue
-        fb_vec = row[mask].values.reshape(1, -1)
-        gen_filtered = gen_df[mask.index[mask]]
-        sims = cosine_similarity(gen_filtered.values, fb_vec)[:, 0]
-        matched_rows.extend(gen_df[sims >= cosine_threshold].to_dict(orient="records"))
-    return pd.DataFrame(matched_rows)
-
-
-FEATURES = [c for c in df.columns if c != "Exited"]
-
-
-def match_kept_features(gen_df, fb_df, cosine_threshold):
-    """Cosine similarity on each feedback row's kept (non-NaN, real) features only, and the generated row must
-    carry the same label as the feedback row. Masked values never take part in the comparison."""
-    matched = []
-    for _, row in fb_df.iterrows():
-        feats = row[FEATURES]
-        kept = feats.notna()
-        if kept.sum() == 0:
-            continue
-        cand = gen_df[gen_df["Exited"].astype(int) == int(row["Exited"])]
-        if cand.empty:
-            continue
-        sims = cosine_similarity(cand[feats.index[kept]].values, feats[kept].values.reshape(1, -1))[:, 0]
-        matched.append(cand[sims >= cosine_threshold])
-    return pd.concat(matched) if matched else gen_df.iloc[:0]
-
-
-if args.filter == "masked_real":
-    from sklearn.neighbors import NearestNeighbors
-    # How far a real row typically is from its nearest other real row; generated rows farther than that from
-    # every real row are implausible, rows at distance ~0 are copies of a real row.
-    _real_nn = NearestNeighbors(n_neighbors=2).fit(df[FEATURES].values)
-    REAL_NN_MAX = float(np.quantile(_real_nn.kneighbors(df[FEATURES].values)[0][:, 1], 0.95))
-    logging.info(f"masked_real: plausibility radius {REAL_NN_MAX:.3f}")
-
-
-def keep_realistic(gen_df):
-    dist = _real_nn.kneighbors(gen_df[FEATURES].values, n_neighbors=1)[0][:, 0]
-    return gen_df[(dist <= REAL_NN_MAX) & (dist > 1e-6)]
-
-
-def sample_generator(n_by_label):
-    """Unconditional sample of sum(n) rows, or (--gen-labels cond) exactly n rows of each label."""
-    total = int(sum(n_by_label.values()))
-    if CONFIG["gen_labels"] == "random":
-        return tvae_gen.sample(total)
+def sample_by_label(n_by_label):
+    """Exactly n rows of each label from the generator."""
     from sdv.sampling import Condition
     conditions = [Condition({"Exited": int(y)}, num_rows=int(n)) for y, n in n_by_label.items() if n > 0]
     out = tvae_gen.sample_from_conditions(conditions)
     return out.sample(frac=1, random_state=np.random.randint(1 << 31)).reset_index(drop=True)
 
 
-def select_topk(pool, fb_df, required, threshold):
-    """Round-robin over feedback rows: each takes its next most cosine-similar, same-label, not yet taken generated
-    row (similarity on the row's kept features only, at least `threshold`) until `required` rows are picked, so
-    every feedback row gets an equal share."""
+# === ALGORITHM 2: data generation from feedback ===
+def generate_from_feedback(feedback):
+    n_target = int(CONFIG["gen_ratio"] * len(df))
+    fb = [(np.array([e["features"][f] for f in FEATURES], dtype=float), int(e["label"])) for e in feedback]
+    order = [fb[i % len(fb)] for i in range(n_target)]                     # feedback elements in turn
+    need = pd.Series([y for _, y in order]).value_counts().to_dict()
+    pool = sample_by_label({y: n * CONFIG["candidates_per_row"] for y, n in need.items()})
     Xp, yp = pool[FEATURES].values.astype(float), pool["Exited"].astype(int).values
-    ranked = []
-    for _, row in fb_df.iterrows():
-        kept = np.flatnonzero(row[FEATURES].notna().values)
-        cand = np.flatnonzero(yp == int(row["Exited"]))
-        if not len(kept) or not len(cand):
+    used = np.zeros(len(pool), bool)
+
+    rows = []
+    for x_bar, y in order:
+        p = np.flatnonzero(~np.isnan(x_bar))                               # positions of the top-k features
+        cand = np.flatnonzero((yp == y) & ~used)
+        if not len(cand):
             continue
-        fb_vec = row[FEATURES].values[kept].astype(float).reshape(1, -1)
-        sims = cosine_similarity(Xp[np.ix_(cand, kept)], fb_vec)[:, 0]
-        order = np.argsort(-sims)[:required]
-        ranked.append(list(cand[order[sims[order] >= threshold]]))
-    used, picks = np.zeros(len(pool), bool), []
-    pos = [0] * len(ranked)
-    while len(picks) < required:
-        progress = False
-        for i, lst in enumerate(ranked):
-            while pos[i] < len(lst) and used[lst[pos[i]]]:
-                pos[i] += 1
-            if pos[i] < len(lst):
-                used[lst[pos[i]]] = True
-                picks.append(lst[pos[i]])
-                progress = True
-                if len(picks) >= required:
-                    break
-        if not progress:
-            break
-    return pool.iloc[picks]
-
-
-def feedback_rows(shap_feedback):
-    """Original algorithm: restore masked features, then generate-and-filter until enough rows match."""
-    fb_df = pd.DataFrame([{**x["features"], "Exited": x["label"]} for x in shap_feedback])
-    restored_df = fb_df.copy()
-    if NEEDS_RESTORE:
-        for col in restored_df.columns:
-            if restored_df[col].isna().sum() > 0:
-                restored_df[col] = restored_df[col].fillna(tvae_restore.sample(len(restored_df))[col])
-
-    required = int(CONFIG["gen_multiplier_fixed"] * len(df))
-    n_batch = int(CONFIG["gen_multiplier"] * len(df))
-    label_share = fb_df["Exited"].astype(int).value_counts(normalize=True)
-    batch_by_label = {y: round(n_batch * p) for y, p in label_share.items()}
-    total_selected, pool = pd.DataFrame(), pd.DataFrame()
-    n_candidates = 0
-    for attempt in range(CONFIG["max_gen_attempts"]):
-        gen_batch = sample_generator(batch_by_label)
-        n_candidates += len(gen_batch)
-        if CONFIG["select"] == "topk":
-            if CONFIG["filter"] == "masked_real":
-                gen_batch = keep_realistic(gen_batch)
-            pool = pd.concat([pool, gen_batch]).drop_duplicates().reset_index(drop=True)
-            total_selected = select_topk(pool, fb_df, required, CONFIG["cosine_sim_threshold"])
-        else:
-            if CONFIG["filter"] == "orig":
-                filtered = match_by_masked_features(gen_batch, restored_df, CONFIG["cosine_sim_threshold"])
-            else:
-                filtered = match_kept_features(gen_batch, fb_df, CONFIG["cosine_sim_threshold"])
-                if CONFIG["filter"] == "masked_real" and len(filtered):
-                    filtered = keep_realistic(filtered)
-            total_selected = pd.concat([total_selected, filtered]).drop_duplicates().reset_index(drop=True)
-        if len(total_selected) >= required:
-            break
-    selected = total_selected.head(required)
-    logging.info(f"Feedback {len(fb_df)} rows -> restored {len(restored_df)} | synthetic {len(selected)} "
-                 f"(required {required}, labels {selected['Exited'].astype(int).value_counts().to_dict() if len(selected) else {}}) "
-                 f"| filter {CONFIG['filter']}/{CONFIG['select']}: {len(total_selected)} passed of {n_candidates} candidates")
-    return restored_df, selected
+        best = cand[np.argmin(((Xp[np.ix_(cand, p)] - x_bar[p]) ** 2).sum(axis=1))]
+        used[best] = True
+        x_hat = Xp[best].copy()
+        x_hat[p] = x_bar[p]                                                # overwrite x_bar into x_hat at p
+        rows.append(np.append(x_hat, y))
+    gen = pd.DataFrame(rows, columns=FEATURES + ["Exited"])
+    gen["Exited"] = gen["Exited"].astype(int)
+    logging.info(f"Feedback {len(fb)} elements -> generated {len(gen)} rows (target {n_target}, "
+                 f"labels {gen['Exited'].value_counts().to_dict()})")
+    return gen
 
 
 # === FLOWER CLIENT DEFINITION ===
@@ -307,25 +181,21 @@ class FLClient(fl.client.NumPyClient):
 
     def fit(self, parameters, config):
         self.set_parameters(parameters)
-        shap_feedback = json.loads(config.get("feedback", "[]"))
-        parts, n_restored, n_synthetic = [df], 0, 0
+        feedback = json.loads(config.get("feedback", "[]"))
+        parts = [df]
 
-        if args.mode == "ours" and shap_feedback:
-            restored_df, selected = feedback_rows(shap_feedback)
-            parts += ([restored_df] if CONFIG["use_restored"] else []) + [selected]
-            n_restored, n_synthetic = (len(restored_df) if CONFIG["use_restored"] else 0), len(selected)
+        if args.mode == "ours" and feedback:
+            parts.append(generate_from_feedback(feedback))
         elif args.mode == "gen":
-            n_gen = int(CONFIG["gen_multiplier_fixed"] * len(df))
             minority = int(df["Exited"].value_counts().idxmin())
-            gen_fixed = sample_generator({minority: n_gen} if CONFIG["gen_labels"] == "cond" else {0: n_gen})
-            parts.append(gen_fixed)
-            n_synthetic = len(gen_fixed)
+            parts.append(sample_by_label({minority: int(CONFIG["gen_ratio"] * len(df))}))
+        n_generated = sum(len(p) for p in parts[1:])
 
         train_data = pd.concat(parts, ignore_index=True)
-        logging.info(f"Round {config.get('server_round')}: feedback={bool(shap_feedback)} | Original={len(df)} "
-                     f"| Restored={n_restored} | Synthetic={n_synthetic} | Total={len(train_data)}")
+        logging.info(f"Round {config.get('server_round')}: feedback={bool(feedback)} | Original={len(df)} "
+                     f"| Generated={n_generated} | Total={len(train_data)}")
 
-        X_tensor = torch.tensor(train_data.drop(columns=["Exited"]).values, dtype=torch.float32)
+        X_tensor = torch.tensor(train_data[FEATURES].values, dtype=torch.float32)
         y_tensor = torch.tensor(train_data["Exited"].values, dtype=torch.float32).unsqueeze(1)
         train_loader = DataLoader(TensorDataset(X_tensor, y_tensor), batch_size=CONFIG["batch_size"], shuffle=True)
 
@@ -344,8 +214,9 @@ class FLClient(fl.client.NumPyClient):
                 logging.info(f"Epoch {epoch + 1} / {CONFIG['epoch']} - Loss: {total_loss / len(train_loader.dataset):.4f}")
 
         return self.get_parameters(config), len(X_tensor), {
-            "client_id": args.client_id, "used_feedback": int(bool(shap_feedback)),
-            "n_restored": n_restored, "n_synthetic": n_synthetic}
+            "client_id": args.client_id, "used_feedback": int(bool(feedback)), "n_generated": n_generated,
+            # rows this client generates from feedback (N); the server sends it that many feedback samples (m = N)
+            "n_feedback": int(CONFIG["gen_ratio"] * len(df)) if args.mode == "ours" else 0}
 
     def evaluate(self, parameters, config):
         return 0.0, len(df), {}  # evaluation is done centrally by the server
@@ -353,5 +224,5 @@ class FLClient(fl.client.NumPyClient):
 
 # === MAIN ===
 if __name__ == "__main__":
-    client = FLClient(SimpleNN(X.shape[1]))
+    client = FLClient(SimpleNN(len(FEATURES)))
     fl.client.start_numpy_client(server_address=CONFIG["server_address"], client=client)

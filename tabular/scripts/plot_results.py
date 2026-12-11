@@ -1,5 +1,5 @@
-"""Test accuracy of FedAvg / DataGen / Ours: per round (mean ± std over seeds) and the last-10-round mean, overall and
-on the customers no client holds.        python scripts/plot_results.py [log_root]  ->  assets/results_accuracy.png
+"""Test accuracy of FedAvg / DataGen / Ours: per round (mean ± std over seeds) and the global model of the round with the
+best validation accuracy, overall and on the customers no client holds.        python scripts/plot_results.py [log_root]  ->  assets/results_accuracy.png
 """
 import glob
 import os
@@ -48,13 +48,14 @@ w, x = 0.26, np.arange(len(groups))
 for i, (m, name, color) in enumerate(METHODS):
     if not logs[m] or "test_grp_missing_accuracy" not in logs[m][0]:
         continue
-    vals = np.array([[l[k].tail(10).mean() for l in logs[m]] for _, k in groups])
+    # global model of the round with the best validation accuracy (picked without the test half)
+    vals = np.array([[l[k].iloc[l["val_accuracy"].idxmax()] for l in logs[m]] for _, k in groups])
     bars = b.bar(x + (i - 1) * w, vals.mean(1), w * 0.92, yerr=vals.std(1), color=color, label=name, capsize=3)
     for bx, v, e in zip(bars, vals.mean(1), vals.std(1)):
         b.text(bx.get_x() + bx.get_width() / 2, v + e + 0.006, f"{v:.3f}", ha="center", fontsize=8)
 b.set_xticks(x, [g for g, _ in groups], fontsize=9)
 b.set_ylim(0.6, 0.95)
-b.set(ylabel="test accuracy (last 10 rounds)", title="Where the gain comes from (y axis starts at 0.6)")
+b.set(ylabel="test accuracy (best-validation global model)", title="Where the gain comes from (y axis starts at 0.6)")
 b.legend(frameon=False, loc="upper right", fontsize=8)
 b.grid(axis="y", alpha=0.25)
 for ax in (a, b):

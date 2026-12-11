@@ -9,5 +9,12 @@ __pycache__/
 # OS
 .DS_Store
 
+# Secrets (e.g. text/.env with the Hugging Face token) and virtual environments
+.env
+.venv/
+
 # Run outputs
 tabular/logs/
+tabular/logs*/
+tabular/sweep/
+text/logs/

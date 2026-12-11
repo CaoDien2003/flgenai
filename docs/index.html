@@ -391,17 +391,22 @@ footer .sep{margin:0 8px;opacity:.5}
       <table>
         <thead><tr><th>Method</th><th>Test accuracy</th></tr></thead>
         <tbody>
-          <tr class="ours"><td>DataGen with Feedback</td><td>0.886</td></tr>
-          <tr><td>DataGen without Feedback</td><td>0.877</td></tr>
-          <tr><td>FedAvg without DataGen</td><td>0.874</td></tr>
+          <tr class="ours"><td>DataGen with Feedback</td><td>0.925</td></tr>
+          <tr><td>FedAvg without DataGen</td><td>0.878</td></tr>
+          <tr><td>DataGen without Feedback</td><td>0.871</td></tr>
         </tbody>
       </table>
     </div>
-    <figcaption><b>Table 1.</b> Mean of the last 10 rounds on the server's test half. Ours is better on every seed (vs FedAvg +0.012, p &lt; 0.001; vs DataGen +0.010, p = 0.02). The gain is on the customers the clients lack (0.693 → 0.751); random generated rows alone barely help.</figcaption>
+    <figcaption><b>Table 1.</b> Best global model (round picked on the server's validation half), test accuracy on the server's test half, mean of 3 seeds; each client gets feedback on its own, only while its local model is not improving. Ours is better on every seed (vs FedAvg +0.047, p = 0.015; vs DataGen +0.054, p = 0.015). The gain is mostly on the customers the clients lack (0.705 → 0.833); generated rows without feedback do not help.</figcaption>
 
     <figure>
       <img src="assets/tabular_distribution.png" alt="Left: label counts across the server set and the five client shards. Right: share of low-transaction customers, 29% on the server and 0% on every client.">
       <figcaption><b>Figure 1.</b> The shards shipped in this repository — uneven in size and class balance, and no client holds a low-transaction customer.</figcaption>
+    </figure>
+
+    <figure>
+      <img src="assets/tabular_result.png" alt="Left: test accuracy per round, Ours above FedAvg from round 5 and staying above about 0.91 to round 30. Right: best-validation global model test accuracy, overall 0.878 / 0.871 / 0.925 and on customers no client holds 0.705 / 0.704 / 0.833.">
+      <figcaption><b>Figure 2.</b> Left: server test accuracy per round (mean ± std over 3 seeds) — Ours pulls ahead from round 5 and stays ahead to the last round (0.914 vs 0.875 for FedAvg). Right: the best global model of each run, picked on validation — the gain comes mostly from the customers no client holds (0.705 → 0.833).</figcaption>
     </figure>
 
     <h3>Image — CIFAR-10</h3>
@@ -416,13 +421,13 @@ footer .sep{margin:0 8px;opacity:.5}
     <p>DistilBERT fine-tuned over 200k+ headlines across 42 categories, split into 6 non-IID subsets (Dirichlet, β = 0.05; five clients plus the server test set). Grad-CAM token feedback drives Gemma-based headline generation.</p>
     <figure>
       <img src="assets/text_result.png" alt="Accuracy over 100 rounds: our method climbs steadily to about 0.8 while FedCOG, FedAvg and generation without feedback stay flat near 0.6.">
-      <figcaption><b>Figure 2.</b> The three baselines plateau near 0.6 for the whole run; feedback-guided generation keeps improving and reaches roughly 0.8 by the final rounds.</figcaption>
+      <figcaption><b>Figure 3.</b> The three baselines plateau near 0.6 for the whole run; feedback-guided generation keeps improving and reaches roughly 0.8 by the final rounds.</figcaption>
     </figure>
 
     <h3>Running time</h3>
     <p>Training starts as ordinary FL and switches on feedback when accuracy drops between consecutive rounds. The server then picks a small subset of clients — typically the three with the lowest accuracy — and flags a few high-error classes for each.</p>
     <ul class="clean">
-      <li><b>Tabular</b> — SHAP feedback ≤ 25 s per round for 5 clients; a 30-round run (1 server + 5 clients, CPU) takes ≈ 6 min with FedAvg and ≈ 11 min with our method.</li>
+      <li><b>Tabular</b> (this repository) — each client gets feedback on its own once its local model stops improving (from round 4–6 on; a client gets it in about 68 % of its rounds); SHAP feedback ≈ 3 s per round for 5 clients; a 30-round run (1 server + 5 clients, CPU, 3 runs in parallel on 24 cores) takes ≈ 1.5 min with FedAvg and ≈ 5 min with our method.</li>
       <li><b>CIFAR-10</b> — 200 synthetic images per class (600 total); feedback ≈ 80 s per client; generation up to 900 s. Generation fires in ~16–18 of 50 rounds.</li>
       <li><b>Text</b> — feedback-driven generation in rounds 9, 20, 27, 47, 52, 74, 86; ≈ 2 h for Grad-CAM and ≈ 5 h for 2,500 samples (vs. 1.5 h without feedback). A plain FedAvg round takes ≈ 743 s; FedCOG ≈ 1,260 s.</li>
     </ul>
@@ -458,8 +463,9 @@ scripts/run_experiments.sh 3 "1 2 3"
     <ul class="clean">
       <li>Model: an MLP of five linear layers (input→64→64→32→16→1) shared by server and clients.</li>
       <li>The server splits its set into a validation half (feedback and plateau detection) and a test half (reporting only, never sent).</li>
-      <li>Feedback fires on a validation plateau (<code class="inl">plateau_window</code>, <code class="inl">plateau_delta</code>) after <code class="inl">min_feedback_round</code>: validation rows with only the SHAP key features kept (|SHAP| ≥ <code class="inl">shap_threshold</code>, at most <code class="inl">top_k_features</code>), the rest masked to NaN, plus the label.</li>
-      <li>Clients never train on the feedback: they sample their TVAE (fitted on client data only) in the feedback's label ratio and keep, for each feedback row, the generated rows most similar on its kept features (<code class="inl">--gen-ratio</code> × local size per round).</li>
+      <li>When: FedAvg over all clients; each client is judged on its own local model on the validation half, and only a client that stopped improving (<code class="inl">plateau_window</code>, <code class="inl">plateau_delta</code>, after <code class="inl">min_feedback_round</code>) gets feedback — an improving client keeps training without it.</li>
+      <li>Algorithm 1: a client that gets feedback receives its top-m most confidently misclassified validation samples (m = the number of rows it generates, <code class="inl">--gen-ratio</code> × local size), split half per label (so the feedback cannot push the model toward one label), each with only the top-k (<code class="inl">--top-k</code>) SHAP features of W_d (the model that gets the sample right with the highest confidence) kept, the rest masked to NaN, plus the label.</li>
+      <li>Algorithm 2: clients never train on the feedback; for each feedback element they take a TVAE sample of its label (TVAE fitted on client data only) closest on the kept features, write the feedback's feature values into it, and train on local data plus <code class="inl">--gen-ratio</code> × local size of those rows per round.</li>
       <li>Everything a run produces lands under one <code class="inl">--log-dir</code>: per-round metrics, timings, feedback JSON, and client logs.</li>
     </ul>
 

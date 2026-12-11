@@ -55,7 +55,7 @@ Feedback is not produced every round. It is triggered once enough rounds have pa
 │   ├── index.html
 │   └── assets/
 ├── tabular/                  # SHAP feedback + TVAE generation
-│   ├── server_tabular.py     # FedAvg, validation/test split, plateau detection, SHAP feedback
+│   ├── server_tabular.py     # FedAvg, validation/test split, per-client plateau detection, SHAP feedback (Algorithm 1)
 │   ├── client_tabular.py     # local training, feedback-guided TVAE sampling + selection
 │   ├── dataset/server/       # server set (validation + test halves)
 │   ├── dataset/client/       # 5 non-IID client shards
@@ -63,9 +63,10 @@ Feedback is not produced every round. It is triggered once enough rounds have pa
 │   ├── scripts/              # run, summarize, rebuild data / generators
 │   └── README.md             # full setup, config and troubleshooting guide
 └── text/                     # Grad-CAM feedback + Gemma generation
-    ├── server_textdata.py    # FedAvg, Grad-CAM token attribution, checkpoints
-    ├── client_textdata.py    # DistilBERT training + prompt-driven headline generation
-    ├── data/                 # server test set + 5 non-IID client shards
+    ├── data/                 # server test set, 5 non-IID client shards, s1.py (server) + c1.py (all 5 clients)
+    ├── scripts/              # run one configuration or all three, plot results
+    ├── server_textdata.py    # older one-client-per-process server (multi-machine / Colab)
+    ├── client_textdata.py    # older single client: DistilBERT training + headline generation
     └── README.md
 ```
 
@@ -92,13 +93,17 @@ client shard. Requires Python 3.8–3.11 — `torch==2.2.2` has no wheel for 3.1
 
 ```bash
 cd text
-pip install -r requirements.txt
+python3.10 -m venv .venv && .venv/bin/pip install -r requirements.txt
+echo 'HF_TOKEN=hf_xxx' > .env          # Gemma is gated: accept its licence on Hugging Face first
 
-python server_textdata.py --num_rounds 30 --ckpt_every 5   # terminal 1
-python client_textdata.py                                  # terminal 2..n
+scripts/run_experiments.sh 1 100       # Ours, DataGen without feedback and FedAvg, 100 rounds each
+python scripts/plot_results.py         # accuracy per round + summary table
 ```
 
-Before the first run, set the paths at the top of both scripts — `TEST_CSV` in the server, `CSV_PATH` and `DRIVE_ROOT` in the client — and supply your own Hugging Face token (Gemma is a gated model). Set `USE_GRADCAM_FEEDBACK = False` to reproduce the generation-without-feedback baseline. Details in [`text/README.md`](text/README.md).
+`data/s1.py` (server) and `data/c1.py` (all 5 clients in one process) do the work; `scripts/run_one.sh <mode> <port>`
+runs a single configuration and resumes it when started again. The older scripts `server_textdata.py` /
+`client_textdata.py` (paths set at the top of each file) remain for multi-machine or Colab runs. Details in
+[`text/README.md`](text/README.md).
 
 ---
 
@@ -106,20 +111,24 @@ Before the first run, set the paths at the top of both scripts — `TEST_CSV` in
 
 ### Tabular — Customer Churn, 30 rounds
 
-Test accuracy on the server's held-out test half (mean of the last 10 rounds, 3 seeds). The server's validation half
-drives feedback; the test half is never used for a decision or sent. The generator is fitted on client data only.
+Feedback and generation as in Algorithms 1 and 2 of the paper; each client gets feedback on its own, only while its
+local model is not improving on the server's validation half. Test accuracy on the server's held-out test half of
+the best global model, the round picked on the validation half, mean of 3 seeds. The test half is never used for a
+decision or sent. The generator is fitted on client data only.
 
 | Method | Test accuracy |
 | --- | ---: |
-| **DataGen with Feedback (ours)** | **0.886** |
-| DataGen without Feedback | 0.877 |
-| FedAvg without DataGen | 0.874 |
+| **DataGen with Feedback (ours)** | **0.925** |
+| FedAvg without DataGen | 0.878 |
+| DataGen without Feedback | 0.871 |
 
-Ours is better than both baselines on every seed (vs FedAvg +0.012, p < 0.001; vs DataGen +0.010, p = 0.02). The gain
-is on the customers the clients lack (0.693 → 0.751 test accuracy); random generated rows alone barely help.
+Ours is better than both baselines on every seed (vs FedAvg +0.047, p = 0.015; vs DataGen +0.054, p = 0.015). The
+gain is mostly on the customers the clients lack (0.705 → 0.833 test accuracy); generated rows without feedback do not
+help. Each client's feedback is split half per label, which keeps the global model stable: the last round's model
+scores 0.914 against FedAvg's 0.875 (details in [`tabular/README.md`](tabular/README.md)).
 
 <p align="center">
-  <img src="tabular/assets/results_accuracy.png" width="900" alt="Tabular test accuracy per round and per customer group for FedAvg, DataGen and Ours.">
+  <img src="tabular/assets/results_accuracy.png" width="900" alt="Left: tabular test accuracy per round, Ours above FedAvg from round 5 and staying above about 0.91 to round 30. Right: best-validation global model test accuracy, overall 0.878 / 0.871 / 0.925 and on customers no client holds 0.705 / 0.704 / 0.833.">
 </p>
 
 ### Image — CIFAR-10, 50 rounds
@@ -138,7 +147,7 @@ Baselines plateau near **0.6**; feedback-guided generation reaches ≈ **0.8** (
 
 | Track | Feedback cost | Generation cost | Notes |
 | --- | --- | --- | --- |
-| Tabular | ≤ 25 s per round (5 clients) | — | 30-round run (1 server + 5 clients, CPU): ≈ 6 min FedAvg, ≈ 11 min ours |
+| Tabular | ≈ 3 s per round (5 clients) | — | 30-round run (1 server + 5 clients, CPU, 3 runs in parallel on 24 cores): ≈ 1.5 min FedAvg, ≈ 5 min ours |
 | CIFAR-10 | ≈ 80 s / client | up to 900 s | 200 images per class; generation fires in ~16–18 of 50 rounds |
 | Text | ≈ 2 h (Grad-CAM) | ≈ 5 h / 2,500 samples | vs. 1.5 h without feedback; FedAvg round ≈ 743 s, FedCOG ≈ 1,260 s |
 
