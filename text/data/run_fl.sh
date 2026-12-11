@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
-# Start 1 server + 5 clients in the background (nohup) on the split_noniid dataset.
-#
-#   ./run_fl.sh                         # 100 rounds, 400 local steps per round
-#   ROUNDS=50 MAX_STEPS=300 ./run_fl.sh
-#   SERVER_ARGS="--eval_locals always" CLIENT_ARGS="--unguided" ./run_fl.sh
-#
-# Stop everything with ./stop_fl.sh. Follow the logs with:
-#   tail -f ~/kt/split_noniid/logs/server_latest.log ~/kt/split_noniid/logs/clients_latest.log
 set -euo pipefail
 
 KT="$HOME/kt"
 DATA="${DATA:-$KT/split_noniid}"
 N_CLIENTS="${N_CLIENTS:-5}"
+PORT="${PORT:-8080}"
+RESUME="${RESUME:-0}"
+
 ROUNDS="${ROUNDS:-100}"
 MAX_STEPS="${MAX_STEPS:-400}"
-PORT="${PORT:-8080}"
-SERVER_ARGS="${SERVER_ARGS:-}"
-CLIENT_ARGS="${CLIENT_ARGS:-}"
+GEN_MODEL="${GEN_MODEL:-Qwen/Qwen2.5-3B-Instruct}"
+GEN_SPEED="${GEN_SPEED:---max_tries 5 --heats_per_batch 8}"
+if [ "${PAPER:-0}" = "1" ]; then    # paper criteria (only deviation: the generator)
+    SERVER_ARGS="${SERVER_ARGS:---top_classes 3 --class_rank rate --lowest_k 5 --top_m 40 --cooldown 6}"
+    CLIENT_ARGS="${CLIENT_ARGS:---gen_model $GEN_MODEL --gen_dtype bf16 --n_per_class 60 --lr 2e-5 \
+--pred_match strict --syn_ratio 0 $GEN_SPEED}"
+else                                # v1_extended without prior matching (extensions, NOT in the paper)
+    LATE_AFTER="${LATE_AFTER:-10}"
+    SERVER_ARGS="${SERVER_ARGS:---top_classes 12 --class_rank count --lowest_k 5 --top_m 40 --cooldown 6 \
+--fallback_trusted}"
+    CLIENT_ARGS="${CLIENT_ARGS:---gen_model $GEN_MODEL --gen_dtype bf16 --n_per_class 60 --lr 2e-5 \
+--pred_match topk --syn_ratio 0.10 --late_after $LATE_AFTER --lr_late 1e-5 --steps_late 200 $GEN_SPEED}"
+fi
 
 LOG="$DATA/logs"
 mkdir -p "$LOG"
@@ -29,8 +34,23 @@ if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
     exit 1
 fi
 
+# New run: move the outputs of the previous run out of the way (nothing is deleted).
+OUTPUTS=(server_ckpt server_feedback server_model metrics synthetic_data server_history.csv)
+for i in $(seq 0 $((N_CLIENTS - 1))); do OUTPUTS+=("client_ckpt_c$i" "datagen_feedback_c$i" "datagen_local_c$i"); done
+if [ "$RESUME" != "1" ]; then
+    BK="$DATA/backup_runs/run_before_$TS"
+    moved=0
+    for o in "${OUTPUTS[@]}"; do
+        if [ -e "$DATA/$o" ]; then mkdir -p "$BK"; mv "$DATA/$o" "$BK/"; moved=1; fi
+    done
+    [ "$moved" = "1" ] && echo "previous run moved to $BK (delete it yourself when no longer needed)"
+fi
+
 CSVS=()
 for i in $(seq 0 $((N_CLIENTS - 1))); do CSVS+=("$DATA/client$i.csv"); done
+
+echo "server args: --rounds $ROUNDS $SERVER_ARGS"
+echo "client args: --max_steps $MAX_STEPS $CLIENT_ARGS"
 
 cd "$KT"
 nohup python3 -u server.py --root "$DATA" --n_clients "$N_CLIENTS" --rounds "$ROUNDS" \
@@ -49,7 +69,7 @@ for _ in $(seq 1 120); do
 done
 echo " ok"
 
-nohup python3 -u client.py --n_clients "$N_CLIENTS" --root "$DATA" --csv "${CSVS[@]}" \
+nohup python3 -u client.py --n_clients "$N_CLIENTS" --root "$DATA" --data_dir "$DATA" --csv "${CSVS[@]}" \
       --server "127.0.0.1:$PORT" --max_steps "$MAX_STEPS" $CLIENT_ARGS > "$LOG/clients_$TS.log" 2>&1 &
 echo $! > "$LOG/clients.pid"
 ln -sf "clients_$TS.log" "$LOG/clients_latest.log"
