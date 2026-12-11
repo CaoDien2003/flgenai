@@ -61,6 +61,8 @@ ap.add_argument("--top_k_tokens", type=int, default=4, help="top-k Grad-CAM toke
 ap.add_argument("--eval_locals", choices=["trigger", "always"], default="trigger",
                 help="evaluate every client model on the test set only in feedback rounds (fast, default) or "
                      "every round (logs client_acc every round)")
+ap.add_argument("--force_trigger_round", type=int, default=0,
+                help="experiment/smoke-test control: trigger feedback at exactly this global round (0 = off)")
 ap.add_argument("--class_rank", choices=["count", "rate"], default="count",
                 help="how the feedback classes of a client are chosen: 'count' = most misclassified test samples "
                      "(the accuracy that can be won back), 'rate' = highest error rate (old behaviour: favours tiny "
@@ -70,12 +72,6 @@ ap.add_argument("--fallback_trusted", action="store_true",
                      "its 'trusted' model is the one with the highest probability of the true label and Grad-CAM is "
                      "taken for the true label on that model. Without it (paper, line 9) a class no model has learned "
                      "yet (e.g. WORLD NEWS, always predicted as THE WORLDPOST) never gets feedback, so never gets data")
-ap.add_argument("--prior_match", action="store_true",
-                help="extension (not in the paper): the server adds a per-class bias to W_g so that its mean prediction "
-                     "on D^t matches the class frequencies of D^t (42 numbers the server already has, Algorithm 1 uses "
-                     "the labels of D^t). Fixes the label shift between the clients and D^t (TRAVEL = 22.6%% of D^t, "
-                     "~1.4%% of the client data). Reported as 'acc_pm' next to the raw accuracy; the best model is "
-                     "chosen and exported WITH the bias. Trigger, feedback and the W_g sent to clients stay raw")
 ARGS = ap.parse_args()
 
 ROOT            = os.path.expanduser(ARGS.root)
@@ -258,41 +254,17 @@ def prune_ckpts():
         except OSError:
             pass
 
-def fit_prior_bias(probs: np.ndarray, idx=None, iters: int = 300) -> np.ndarray:
-    """Per-class bias b (added to the logits) such that mean softmax(log p + b) over D^t[idx] = class frequency of
-    D^t[idx]. Fixed-point iteration b += log(target) - log(mean prediction)."""
-    idx = np.arange(len(probs)) if idx is None else idx
-    lp  = np.log(probs[idx] + 1e-12)
-    tgt = np.bincount(TEST_Y[idx], minlength=NUM_LABELS) / len(idx) + 1e-9
-    b = np.zeros(NUM_LABELS)
-    for _ in range(iters):
-        z = lp + b; z -= z.max(1, keepdims=True); q = np.exp(z); q /= q.sum(1, keepdims=True)
-        b += np.log(tgt) - np.log(q.mean(0) + 1e-9)
-    return b
-
-def apply_bias(probs: np.ndarray, b: np.ndarray) -> np.ndarray:
-    z = np.log(probs + 1e-12) + b
-    z -= z.max(1, keepdims=True); q = np.exp(z)
-    return q / q.sum(1, keepdims=True)
-
-def export_model(g_round: int, acc: float, bias=None) -> None:
+def export_model(g_round: int, acc: float) -> None:
     """Save the global model that is currently loaded in MODEL as a Hugging Face folder (+ tokenizer + label names),
     so it can be opened with AutoModelForSequenceClassification / predict.py without Flower."""
     cfg = MODEL.model.config
     cfg.id2label = {v: k for k, v in label2id.items()}
     cfg.label2id = dict(label2id)
     os.makedirs(BEST_DIR, exist_ok=True)
-    clf = MODEL.model.classifier.bias
-    if bias is not None:                                  # --prior_match: bake the bias into the exported model
-        with torch.no_grad():
-            clf += torch.as_tensor(bias, dtype=clf.dtype, device=clf.device)
     MODEL.model.save_pretrained(BEST_DIR)
-    if bias is not None:
-        with torch.no_grad():
-            clf -= torch.as_tensor(bias, dtype=clf.dtype, device=clf.device)
     TOKENIZER.save_pretrained(BEST_DIR)
     with open(os.path.join(BEST_DIR, "info.json"), "w") as f:
-        json.dump({"global_round": g_round, "test_accuracy": acc, "prior_matched": bias is not None}, f, indent=2)
+        json.dump({"global_round": g_round, "test_accuracy": acc}, f, indent=2)
     print(f"[Server] new best global model (round {g_round}, acc {acc:.4f}) saved to {BEST_DIR}")
 
 def fatal(msg: str):
@@ -309,13 +281,14 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
         self.hist         = hist or []
         self.prev_acc     = self.hist[-1]["test"] if self.hist else None
         self.prev_loss    = self.hist[-1]["loss"] if self.hist else None
-        self.best_acc     = max([h.get("test_prior_matched") or h["test"] for h in self.hist], default=-1.0)
+        self.best_acc     = max([h["test"] for h in self.hist], default=-1.0)
         # global round numbers of the last trigger (so the cool-down survives a restart)
         self.last_trigger = max([h["round"] for h in self.hist if h.get("feedback")], default=-10**9)
         if self.hist and self.hist[-1].get("feedback"):
             # the feedback of that trigger only lived in memory of the previous process: allow a new trigger
             self.last_trigger = -10**9
-        self.pending      = {}          # cid -> JSON string (feedback for the next round)
+        self.pending      = {}          # client NAME (c0..c4) -> JSON string (feedback for the next round)
+        self.cid2name     = {}          # Flower connection id (ip:port) -> client name, learnt from the fit results
         self.gen_trigger  = False
         self.empty_rounds = 0
         self._cache       = {}          # server_round -> (loss, acc)
@@ -330,9 +303,16 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
             cfg["global_round"] = int(self.start_round + server_round)
             if self.gen_trigger:
                 cfg["gen_trigger"] = 1
-            if proxy.cid in self.pending:
-                cfg["misclass_map"] = self.pending[proxy.cid]
+            name = self.cid2name.get(proxy.cid)
+            if name is not None and name in self.pending:
+                # Algorithm 1 line 21: the feedback computed for client `name` goes to the connection that sent
+                # `name`'s model. feedback_for lets the client verify it is the intended receiver.
+                cfg["misclass_map"] = self.pending.pop(name)
+                cfg["feedback_for"] = name
+                print(f"[Server] round {cfg['global_round']}: feedback for {name} -> connection {proxy.cid}")
             out.append((proxy, FitIns(ins.parameters, cfg)))
+        for name in self.pending:                                   # its connection is gone (client restarted)
+            print(f"[Server] WARNING: feedback for {name} NOT delivered: no connected client with that name")
         self.pending, self.gen_trigger = {}, False
         self._t_round = time.time()                                # start of the fit round (clients start now)
         return out
@@ -373,25 +353,17 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
         acc, loss = sc["accuracy"], sc["loss"]
         per_class_report(g_probs).to_csv(os.path.join(METRIC_DIR, f"per_class_round_{g_round}.csv"), index=False)
         self._cache[server_round] = (loss, acc)
-        acc_pm, bias = None, None
-        if ARGS.prior_match:
-            bias   = fit_prior_bias(g_probs)
-            acc_pm = float((apply_bias(g_probs, bias).argmax(1) == TEST_Y).mean())
-            ev, od = np.arange(0, N_TEST, 2), np.arange(1, N_TEST, 2)   # sanity check: fit on one half, test on the other
-            b_half = fit_prior_bias(g_probs, ev)
-            acc_cv = float((apply_bias(g_probs[od], b_half).argmax(1) == TEST_Y[od]).mean())
-            print(f"[Server] round {g_round}: prior-matched acc_pm = {acc_pm:.4f} (raw {acc:.4f}; bias fitted on half of "
-                  f"D^t, tested on the other half: {acc_cv:.4f})")
-        sel = acc_pm if acc_pm is not None else acc
-        if sel > self.best_acc:                              # MODEL currently holds W_g (see predict_probs)
-            self.best_acc = sel
-            export_model(g_round, sel, bias)
+        if acc > self.best_acc:                              # MODEL currently holds W_g (see predict_probs)
+            self.best_acc = acc
+            export_model(g_round, acc)
 
         enough   = g_round >= MIN_ROUND                                         # condition (1)
         overfit  = self._clients_overfit(results, loss)                         # condition (2)
         plateau  = self.prev_acc is not None and (acc - self.prev_acc) < PLATEAU_DELTA   # condition (3)
         cooled   = g_round - self.last_trigger >= COOLDOWN
         trigger  = enough and (overfit or plateau) and cooled                   # line 2
+        if ARGS.force_trigger_round and g_round == ARGS.force_trigger_round:
+            trigger = True
 
         # lines 3-5: probabilities of every W_i^l on D^t. The trigger needs only W_g, so with --eval_locals trigger
         # (default) the local models are evaluated only when Algorithm 1 actually runs: on a 32k test set this
@@ -402,6 +374,7 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
         for proxy, fit_res in results:
             m = getattr(fit_res, "metrics", None) or {}
             names.append(proxy.cid); shown.append(str(m.get("client", proxy.cid)))
+            self.cid2name[proxy.cid] = shown[-1]
             if need_locals:
                 w = parameters_to_ndarrays(fit_res.parameters)
                 weights[proxy.cid] = w; probs.append(predict_probs(w))
@@ -434,7 +407,7 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
         self.prev_acc, self.prev_loss = acc, loss
         t_fb = time.time() - t1
         self.hist.append({"round": g_round, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                          "test": acc, "loss": loss, **({"test_prior_matched": acc_pm} if acc_pm is not None else {}),
+                          "test": acc, "loss": loss,
                           **{k: round(v, 4) for k, v in sc.items() if k not in ("accuracy", "loss")},
                           "feedback": trigger, "n_feedback_items": n_fb,
                           "fit_time_s": round(t_fit, 1), "eval_time_s": round(t_eval, 1),
@@ -520,7 +493,7 @@ class FeedbackFedAvg(fl.server.strategy.FedAvg):
         total = 0
         for ci in chosen:
             if fb[ci]:
-                self.pending[names[ci]] = json.dumps(fb[ci])       # line 21
+                self.pending[shown[ci]] = json.dumps(fb[ci])       # line 21 (keyed by the client's own name)
                 total += sum(len(v) for v in fb[ci].values())
         with open(os.path.join(FB_LOG_DIR, f"feedback_round_{g_round}.json"), "w") as f:
             json.dump({shown[ci]: fb[ci] for ci in chosen}, f, indent=2)
@@ -563,8 +536,7 @@ if __name__ == "__main__":
                          f"To start a fresh run delete/rename {CKPT_DIR}")
     print(f"[Server] start at round {start}, running {remaining} more rounds (total {NUM_ROUNDS}), "
           f"waiting for {NUM_CLIENTS} clients; feedback={'ON' if USE_FEEDBACK else 'OFF (unguided)'}"
-          f"{' + fallback trusted model (extension)' if USE_FEEDBACK and ARGS.fallback_trusted else ''}"
-          f"{' | prior matching on D^t (extension)' if ARGS.prior_match else ''}")
+          f"{' + fallback trusted model (extension)' if USE_FEEDBACK and ARGS.fallback_trusted else ''}")
     cfg = (fl.server.ServerConfig(num_rounds=remaining)
            if hasattr(fl.server, "ServerConfig") else {"num_rounds": remaining})
     fl.server.start_server(server_address=SERVER_ADDRESS, config=cfg, strategy=strategy)

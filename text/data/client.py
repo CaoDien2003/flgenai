@@ -5,6 +5,7 @@ try:                                           # flush every line, also when std
 except Exception:
     pass
 
+# (1) old flwr + new protobuf: pure-Python parser (set BEFORE importing flwr)
 try:
     import google.protobuf as _pb
     _v = tuple(int(x) for x in _pb.__version__.split(".")[:2])
@@ -13,6 +14,7 @@ try:
 except Exception:
     os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
 
+# (2) privately installed libraries (nothing in the shared environment is touched); appended => server packages win
 _PRIV = os.path.expanduser("~/kt/pylibs")
 if os.path.isdir(_PRIV) and _PRIV not in sys.path:
     sys.path.append(_PRIV)
@@ -24,6 +26,7 @@ from typing import Dict, List
 
 import flwr as fl
 import grpc
+import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
@@ -32,18 +35,25 @@ from torch.utils.data import DataLoader, Dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer, DistilBertForSequenceClassification
 from huggingface_hub import login
 
+# Fix "fit_round received 0 results and N failures" (flwr 0.19 cannot serialise a non-empty config with
+# protobuf >= 4.x, the failure happens on the server and the clients just wait forever).
 import flwr_compat
 print("[Init]", flwr_compat.apply())
 
 from text_common import (MODEL_ID, LABEL2ID as TC_LABEL2ID, build_prompt, clean_generation,
                          contains_all_words, dedup_key, norm_word)
 
+# ── Fix "the 2nd client is closed by the server right away (StopIteration)" ─────────────────────
+# flwr 0.19 uses the peer address (ip:port) of the TCP connection as the client id (cid). By default gRPC SHARES
+# one TCP connection between all channels to the same address inside one process => two clients get the SAME cid
+# => the server rejects the second one. A private subchannel pool per channel => one TCP connection per client.
 _orig_insecure_channel = grpc.insecure_channel
 def _insecure_channel_local_pool(target, options=None, *args, **kwargs):
     opts = list(options or []) + [("grpc.use_local_subchannel_pool", 1)]
     return _orig_insecure_channel(target, opts, *args, **kwargs)
 grpc.insecure_channel = _insecure_channel_local_pool
 
+# ───────────────────────── ARGUMENTS ─────────────────────────
 ap = argparse.ArgumentParser()
 ap.add_argument("--n_clients", type=int, default=5)
 ap.add_argument("--ids", nargs="+", default=None, help="default c0..c{n-1}")
@@ -89,6 +99,14 @@ ap.add_argument("--target_per_heat", type=int, default=3,
 ap.add_argument("--max_passes", type=int, default=3, help="passes over the feedback items while |D_g| < N")
 ap.add_argument("--max_tries", type=int, default=10, help="sampled generations per feedback item and pass")
 ap.add_argument("--heats_per_batch", type=int, default=4, help="feedback items generated together in one GPU batch")
+ap.add_argument("--late_after", type=int, default=0,
+                help="drift control: from this GLOBAL round on use --lr_late and --steps_late (0 = off). "
+                     "Fast learning first (e.g. lr 2e-5, 400 steps), then smaller local updates so the clients do "
+                     "not pull W_g back to their own label distribution")
+ap.add_argument("--lr_late", type=float, default=1e-5)
+ap.add_argument("--steps_late", type=int, default=200)
+ap.add_argument("--gen_dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto",
+                help="dtype of the generator on the GPU (auto = bf16 if torch says it is supported, else fp16)")
 ARGS = ap.parse_args()
 
 IDS  = ARGS.ids or [f"c{i}" for i in range(ARGS.n_clients)]
@@ -152,8 +170,11 @@ else:
 MAX_STEPS = ARGS.max_steps
 print(f"[Init] device={device} server={SERVER_ADDRESS} clients={IDS} gen_model={ARGS.gen_model} "
       f"mode={'FedAvg only (no datagen)' if ARGS.no_datagen else ('guided (feedback)' if USE_GRADCAM_FEEDBACK else 'unguided')} "
-      f"parallel_train={ARGS.parallel_train or min(len(IDS), 2)} amp={USE_AMP} max_steps={MAX_STEPS or 'off'}")
+      f"parallel_train={ARGS.parallel_train or min(len(IDS), 2)} amp={USE_AMP} max_steps={MAX_STEPS or 'off'} "
+      f"lr={ARGS.lr}" + (f" -> from round {ARGS.late_after}: lr={ARGS.lr_late} steps={ARGS.steps_late}"
+                          if ARGS.late_after > 0 else ""))
 
+# ───────────────────────── LABELS ─────────────────────────
 with open(LABEL_MAP_PATH, encoding="utf-8") as f:
     label2id: Dict[str, int] = json.load(f)
 NUM_LABELS  = len(label2id)
@@ -162,7 +183,9 @@ if label2id != TC_LABEL2ID:
     print("[WARNING] label2id.json DIFFERS from text_common.LABELS -> label ids may be inconsistent between "
           "server/client and G. Use the same label table everywhere.")
 
+# ───────────────────────── GPU coordination ─────────────────────────
 class GpuGate:
+    """Training: at most max_train clients at once. Generation (Gemma): exclusive and preferred over training."""
     def __init__(self, max_train: int):
         self.cv, self.max_train = threading.Condition(), max(1, max_train)
         self.n_train, self.gen, self.gen_waiting = 0, False, 0
@@ -197,6 +220,7 @@ class GpuGate:
 
 GATE = GpuGate(ARGS.parallel_train or min(len(IDS), 2))
 
+# ───────────────────────── Shared Gemma ─────────────────────────
 _GEMMA = {}
 def get_gemma():
     if not _GEMMA:
@@ -205,7 +229,9 @@ def get_gemma():
         tok.padding_side = "left"
         if tok.pad_token is None:
             tok.pad_token = tok.eos_token
-        if use_cuda:
+        if use_cuda and ARGS.gen_dtype != "auto":
+            dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[ARGS.gen_dtype]
+        elif use_cuda:
             dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         else:
             dtype = torch.float32
@@ -276,7 +302,8 @@ def _dump(path, obj):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False, indent=2)
 
-class DistilBertClassifier(nn.Module):
+# ───────────────────────── Classifier ─────────────────────────
+class DistilBertClassifier(nn.Module):          # MUST be identical to the server (same parameter names)
     def __init__(self, num_labels):
         super().__init__()
         self.model = DistilBertForSequenceClassification.from_pretrained(BASE_MODEL, num_labels=num_labels)
@@ -296,7 +323,7 @@ class EncodedDataset(Dataset):
     def __getitem__(self, i):
         return {"input_ids": self.ids[i], "attention_mask": self.mask[i], "labels": self.y[i]}
 
-
+# ───────────────────────── Client ─────────────────────────
 class NewsClient(fl.client.NumPyClient):
     def __init__(self, cid: str, csv_path: str):
         super().__init__()
@@ -477,6 +504,11 @@ class NewsClient(fl.client.NumPyClient):
         n_before = len(self.syn_texts)
         t_gen = time.time()
         mis = config.get("misclass_map")
+        if mis and config.get("feedback_for", self.cid) != self.cid:
+            print(f"[Client {self.cid}] !!! received feedback addressed to {config.get('feedback_for')}: IGNORED")
+            mis = None
+        if mis:
+            print(f"[Client {self.cid}] round {rnd}: received server feedback for classes {sorted(json.loads(mis), key=int)}")
         self.status = f"round {rnd}: " + ("generating data (waiting for the GPU)"
                                           if (mis or config.get("gen_trigger")) else "waiting for the GPU to train")
         try:
@@ -504,7 +536,7 @@ class NewsClient(fl.client.NumPyClient):
                 f"{self.base}/synthetic_data/synthetic_{self.cid}_round{rnd}.csv", index=False)
         t_train = time.time()
 
-        # Train on D_aug = D_local U D_g
+        # ---------- Train on D_aug = D_local U D_g ----------
         if self.syn_texts:
             s_ids, s_mask = encode(self.tokenizer, self.syn_texts)
             # oversample D_g: a few hundred synthetic texts next to 50-70k real ones are otherwise invisible
@@ -523,9 +555,12 @@ class NewsClient(fl.client.NumPyClient):
         loss_fn = nn.CrossEntropyLoss()
         last_loss = 0.0
 
+        late = ARGS.late_after > 0 and rnd >= ARGS.late_after
+        LR_R = ARGS.lr_late if late else LR                      # learning rate and local steps of THIS round
+        MAX_STEPS = ARGS.steps_late if late else globals()["MAX_STEPS"]
         with GATE.train():
             self.model.train()
-            opt = optim.AdamW(self.model.parameters(), lr=LR)
+            opt = optim.AdamW(self.model.parameters(), lr=LR_R)
             # --max_steps > 0: a fixed number of local steps per round (random batches of D_aug, every client the
             # same amount of work) instead of LOCAL_EPOCHS full passes. Shorter local training = less client drift.
             n_epochs = LOCAL_EPOCHS if MAX_STEPS <= 0 else 10**9
@@ -576,8 +611,12 @@ class NewsClient(fl.client.NumPyClient):
         return 0.0, len(self.real_texts), {}      # the server evaluates by itself (fraction_eval=0)
 
     def get_properties(self, config=None):
+        # Old flwr: if the client does NOT define get_properties, start_numpy_client runs
+        # `del NumPyClientWrapper.get_properties` (an attribute of the CLASS). With several clients in several
+        # threads the second one deletes it again -> AttributeError. Defining it avoids that.
         return {}
 
+# ───────────────────────── Run ─────────────────────────
 def wait_for_server(addr: str, tries: int = 6, delay: int = 5) -> bool:
     host, _, port = addr.rpartition(":")
     for i in range(1, tries + 1):
@@ -605,6 +644,7 @@ def run_client(client: NewsClient, idx: int = 0):
         traceback.print_exc()
 
 def heartbeat(clients, every: int = 60):
+    """Print every client's status once a minute to show the process is alive and what it is doing."""
     while True:
         time.sleep(every)
         print("[Heartbeat] " + " | ".join(f"{c.cid}: {c.status}" for c in clients))
