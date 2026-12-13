@@ -18,3 +18,4 @@ tabular/logs/
 tabular/logs*/
 tabular/sweep/
 text/logs/
+text/data/lora.pt

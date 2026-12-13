@@ -1,15 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Folder of this script: server.py, client.py, finetune_gen.py and lora.pt are looked up here first.
+SRC="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 KT="$HOME/kt"
-DATA="${DATA:-$KT/split_noniid}"
+CODE="$KT"
+[ -f "$SRC/server.py" ] && CODE="$SRC"
+if [ -z "${DATA:-}" ]; then
+    if [ -f "$SRC/test.csv" ]; then DATA="$SRC"; else DATA="$KT/split_noniid"; fi
+fi
 N_CLIENTS="${N_CLIENTS:-5}"
 PORT="${PORT:-8080}"
 RESUME="${RESUME:-0}"
 
 ROUNDS="${ROUNDS:-100}"
 MAX_STEPS="${MAX_STEPS:-400}"
-GEN_MODEL="${GEN_MODEL:-Qwen/Qwen2.5-3B-Instruct}"
+
+# Generator: the fine-tuned model by default, merged from lora.pt when needed.
+# Baseline run with the original model:  GEN_MODEL=Qwen/Qwen2.5-3B-Instruct ./run_fl.sh
+LORA="${LORA:-$CODE/lora.pt}"
+GEN_FT="${GEN_FT:-$KT/gen_ft}"
+MERGE=0
+if [ -z "${GEN_MODEL:-}" ]; then
+    GEN_MODEL="$GEN_FT"
+    # ".merged" is written only after a successful merge, so an interrupted merge is done again
+    if [ ! -f "$GEN_FT/.merged" ] || { [ -f "$LORA" ] && [ "$LORA" -nt "$GEN_FT/.merged" ]; }; then MERGE=1; fi
+fi
+
 GEN_SPEED="${GEN_SPEED:---max_tries 5 --heats_per_batch 8}"
 if [ "${PAPER:-0}" = "1" ]; then    # paper criteria (only deviation: the generator)
     SERVER_ARGS="${SERVER_ARGS:---top_classes 3 --class_rank rate --lowest_k 5 --top_m 40 --cooldown 6}"
@@ -34,6 +51,15 @@ if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
     exit 1
 fi
 
+# Merge the adapter (CPU). Done before the old outputs are moved: a failed merge changes nothing else.
+if [ "$MERGE" = "1" ]; then
+    if [ ! -f "$LORA" ]; then echo "adapter not found: $LORA"; exit 1; fi
+    echo "merging $LORA -> $GEN_FT"
+    rm -f "$GEN_FT/.merged"
+    python3 -u "$CODE/finetune_gen.py" --merge_only "$LORA" --out "$GEN_FT"
+    touch "$GEN_FT/.merged"
+fi
+
 # New run: move the outputs of the previous run out of the way (nothing is deleted).
 OUTPUTS=(server_ckpt server_feedback server_model metrics synthetic_data server_history.csv)
 for i in $(seq 0 $((N_CLIENTS - 1))); do OUTPUTS+=("client_ckpt_c$i" "datagen_feedback_c$i" "datagen_local_c$i"); done
@@ -49,10 +75,11 @@ fi
 CSVS=()
 for i in $(seq 0 $((N_CLIENTS - 1))); do CSVS+=("$DATA/client$i.csv"); done
 
+echo "code: $CODE   data: $DATA   generator: $GEN_MODEL"
 echo "server args: --rounds $ROUNDS $SERVER_ARGS"
 echo "client args: --max_steps $MAX_STEPS $CLIENT_ARGS"
 
-cd "$KT"
+cd "$CODE"
 nohup python3 -u server.py --root "$DATA" --n_clients "$N_CLIENTS" --rounds "$ROUNDS" \
       --address "0.0.0.0:$PORT" $SERVER_ARGS > "$LOG/server_$TS.log" 2>&1 &
 echo $! > "$LOG/server.pid"
