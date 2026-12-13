@@ -45,7 +45,7 @@ from transformers import AutoTokenizer, DistilBertForSequenceClassification
 
 # ───────────────────────── CONFIG ─────────────────────────
 ap = argparse.ArgumentParser()
-ap.add_argument("--root", default=os.path.expanduser("~/kt/split_noniid"),
+ap.add_argument("--root", default=os.path.expanduser("~/kt/split_noniid_33"),
                 help="folder with test.csv + label2id.json; every output (ckpt, history, metrics, feedback) goes here")
 ap.add_argument("--address", default="0.0.0.0:8080")
 ap.add_argument("--n_clients", type=int, default=5)
@@ -121,6 +121,10 @@ STOP |= set("give get got make made always again begin even every many much ever
 with open(LABEL_MAP_PATH, encoding="utf-8") as f:
     label2id = json.load(f)
 NUM_LABELS = len(label2id)
+from text_common import LABEL2ID as TC_LABEL2ID
+if label2id != TC_LABEL2ID:          # same check as the clients: one label table everywhere
+    raise SystemExit(f"[Server] {LABEL_MAP_PATH} ({NUM_LABELS} labels) differs from text_common.LABELS "
+                     f"({len(TC_LABEL2ID)} labels).")
 
 class DistilBertClassifier(nn.Module):              # MUST be identical to the client (same parameter names)
     def __init__(self, num_labels):

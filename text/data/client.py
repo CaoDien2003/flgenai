@@ -179,9 +179,9 @@ with open(LABEL_MAP_PATH, encoding="utf-8") as f:
     label2id: Dict[str, int] = json.load(f)
 NUM_LABELS  = len(label2id)
 LABEL_NAMES = {v: k for k, v in label2id.items()}
-if label2id != TC_LABEL2ID:
-    print("[WARNING] label2id.json DIFFERS from text_common.LABELS -> label ids may be inconsistent between "
-          "server/client and G. Use the same label table everywhere.")
+if label2id != TC_LABEL2ID:          # a mismatch would silently corrupt label ids, so stop here
+    raise SystemExit(f"[Init] {LABEL_MAP_PATH} ({NUM_LABELS} labels) differs from text_common.LABELS "
+                     f"({len(TC_LABEL2ID)} labels). Use the same label table everywhere.")
 
 # ───────────────────────── GPU coordination ─────────────────────────
 class GpuGate:
