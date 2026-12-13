@@ -116,19 +116,22 @@ local model is not improving on the server's validation half. Test accuracy on t
 the best global model, the round picked on the validation half, mean of 3 seeds. The test half is never used for a
 decision or sent. The generator is fitted on client data only.
 
-| Method | Test accuracy |
-| --- | ---: |
-| **DataGen with Feedback (ours)** | **0.925** |
-| FedAvg without DataGen | 0.878 |
-| DataGen without Feedback | 0.871 |
+| Method | Accuracy | Precision | Recall | F1 | Paper (accuracy) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **DataGen with Feedback (ours)** | **0.920** | **0.803** | **0.670** | **0.729** | 0.928 |
+| FedAvg without DataGen | 0.878 | 0.654 | 0.512 | 0.574 | 0.832 |
+| DataGen without Feedback | 0.874 | 0.626 | 0.537 | 0.577 | 0.824 |
+| Centralized Training | 0.901 | 0.705 | 0.663 | 0.683 | 0.843 |
 
-Ours is better than both baselines on every seed (vs FedAvg +0.047, p = 0.015; vs DataGen +0.054, p = 0.015). The
-gain is mostly on the customers the clients lack (0.705 → 0.833 test accuracy); generated rows without feedback do not
-help. Each client's feedback is split half per label, which keeps the global model stable: the last round's model
-scores 0.914 against FedAvg's 0.875 (details in [`tabular/README.md`](tabular/README.md)).
+Ours reaches the paper's accuracy (0.920 vs 0.928) with the same ranking (Ours > Centralized > FedAvg > DataGen),
+and is better than both baselines on every seed (vs FedAvg +0.042, p = 0.03; vs DataGen +0.046, p = 0.02). The gain
+is mostly on the customers the clients lack (0.708 → 0.822); generated rows without feedback do not help. The
+baselines are higher than in the paper on this split, and Ours has a lower recall (0.67 vs 0.91). Each client's
+feedback is split half per label, which keeps the global model stable: the last round's model scores 0.912 against
+FedAvg's 0.872 (details in [`tabular/README.md`](tabular/README.md)).
 
 <p align="center">
-  <img src="tabular/assets/results_accuracy.png" width="900" alt="Left: tabular test accuracy per round, Ours above FedAvg from round 5 and staying above about 0.91 to round 30. Right: best-validation global model test accuracy, overall 0.878 / 0.871 / 0.925 and on customers no client holds 0.705 / 0.704 / 0.833.">
+  <img src="tabular/assets/results_accuracy.png" width="900" alt="Left: test accuracy per round of all four methods; centralized training (50 epochs per round on the pooled client data) stays near 0.89, Ours rises above it from about round 13. Right: best-validation model test accuracy of FedAvg / DataGen / Ours / Centralized, overall 0.878 / 0.874 / 0.920 / 0.901 and on customers no client holds 0.708 / 0.708 / 0.822 / 0.768.">
 </p>
 
 ### Image — CIFAR-10, 50 rounds

@@ -128,6 +128,7 @@ tabular/
 ├── scripts/
 │   ├── run_one.sh             # one run: 1 server + 5 clients
 │   ├── run_experiments.sh     # FedAvg, DataGen and Ours for every seed
+│   ├── centralized.py         # centralized baseline: same MLP on all client data pooled, 30 rounds x 50 epochs
 │   ├── summarize.py           # test accuracy table + paired t-test
 │   ├── plot_results.py        # assets/results_accuracy.png
 │   ├── make_split.py          # rebuild dataset/ from the raw table
@@ -161,8 +162,9 @@ All commands run from `tabular/`.
 
 ```bash
 scripts/run_experiments.sh 3 "1 2 3"     # FedAvg, DataGen, Ours x seeds 1-3, 3 runs in parallel
+for s in 1 2 3; do python scripts/centralized.py --seed $s & done; wait   # centralized baseline -> logs/centralized_s<seed>/
 python scripts/summarize.py              # test accuracy per seed, mean, paired t-test (--pick best-val|final|best-test)
-python scripts/plot_results.py           # assets/results_accuracy.png
+python scripts/plot_results.py           # assets/results_accuracy.png (all 4 methods)
 ```
 
 Each run is 30 rounds × 50 local epochs and writes to `logs/<mode>_s<seed>/`. Set `PYTHON=/path/to/python` if
@@ -221,39 +223,64 @@ DataGen.
 the best **validation** accuracy is picked, and that model's **test** accuracy is reported. The test half never
 takes part in the choice, so the number is not inflated by picking a lucky round on the data it is scored on.
 
-| Method | Test accuracy | Seed 1 | Seed 2 | Seed 3 | Customers no client holds |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| FedAvg | 0.878 | 0.878 | 0.882 | 0.875 | 0.705 |
-| DataGen (generated rows, no feedback) | 0.871 | 0.863 | 0.873 | 0.875 | 0.704 |
-| **Ours (SHAP feedback)** | **0.925** | **0.930** | **0.917** | **0.927** | **0.833** |
+| Method | Accuracy | Seed 1 | Seed 2 | Seed 3 | Precision | Recall | F1 | Customers no client holds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Ours (SHAP feedback)** | **0.920** | **0.925** | **0.915** | **0.921** | **0.803** | **0.670** | **0.729** | **0.822** |
+| FedAvg | 0.878 | 0.875 | 0.888 | 0.872 | 0.654 | 0.512 | 0.574 | 0.708 |
+| DataGen (generated rows, no feedback) | 0.874 | 0.869 | 0.879 | 0.875 | 0.626 | 0.537 | 0.577 | 0.708 |
+| Centralized (all client data pooled, same MLP, 30 rounds × 50 epochs) | 0.901 | 0.898 | 0.900 | 0.906 | 0.705 | 0.663 | 0.683 | 0.768 |
 
-Always predicting "stay" scores 0.839.
+Precision, recall and F1 are for the churn class. Always predicting "stay" scores 0.839.
 
-- Ours vs FedAvg: **+0.047** (paired t-test p = 0.015, better on 3/3 seeds).
-- Ours vs DataGen: **+0.054** (p = 0.015, 3/3 seeds).
-- DataGen vs FedAvg: −0.008 (p = 0.22): generated rows without feedback do not help.
+- Ours vs FedAvg: **+0.042** (paired t-test p = 0.03, better on 3/3 seeds).
+- Ours vs DataGen: **+0.046** (p = 0.02, 3/3 seeds).
+- DataGen vs FedAvg: −0.004 (p = 0.41): generated rows without feedback do not help.
+- Ours vs Centralized: **+0.019** (p = 0.04, 3/3 seeds). Ours is above centralized training on the pooled client
+  data: the server's test data differ in distribution from the client data, and feedback drawn from the server's
+  validation half moves the model toward it.
 
-The gain is on the customers the clients lack: on low-transaction customers test accuracy goes from 0.705 (FedAvg) to
-0.833, and on the customers the clients already hold it also rises a little (0.949 → 0.963). Writing the feedback's
-feature values into the generated rows is what carries them: the generator alone, fitted on client data only, never
-produces a low-transaction customer (0 of 20,000 samples).
+The gain is mostly on the customers the clients lack: on low-transaction customers test accuracy goes from 0.708
+(FedAvg) to 0.822 (centralized 0.768), and on the customers the clients already hold it also rises a little (0.948 → 0.961). Writing the
+feedback's feature values into the generated rows is what carries them: the generator alone, fitted on client data
+only, never produces a low-transaction customer (0 of 20,000 samples).
+
+Runs are not bit-for-bit repeatable (5 clients and 9 runs in parallel, so the client order differs): an earlier run of
+the same code gave 0.925 for Ours, and the baselines moved by up to ±0.006.
+
+### Compared with the paper
+
+The paper's tabular table (Bank Customer Churn, 30 rounds) next to this reproduction on `tabular/dataset`:
+
+| Method | Accuracy (paper / here) | Precision | Recall | F1 |
+| --- | ---: | ---: | ---: | ---: |
+| **Ours** | **0.928 / 0.920** | 0.777 / 0.803 | 0.907 / 0.670 | 0.837 / 0.729 |
+| FedAvg without DataGen | 0.832 / 0.878 | 0.607 / 0.654 | 0.496 / 0.512 | 0.546 / 0.574 |
+| DataGen without Feedback | 0.824 / 0.874 | 0.580 / 0.626 | 0.498 / 0.537 | 0.536 / 0.577 |
+| Centralized Training | 0.843 / 0.901 | 0.448 / 0.705 | 0.673 / 0.663 | 0.538 / 0.683 |
+
+- **The same:** Ours reaches the paper's accuracy (0.920 vs 0.928); the ranking is the same (Ours > Centralized >
+  FedAvg > DataGen); Ours beats centralized training, and DataGen without feedback is below FedAvg, as in the paper.
+- **Different:** the baselines here are 0.04–0.06 higher, so the gain over FedAvg is +0.042 instead of +0.096 (the
+  client/server split of `tabular/dataset` is not the paper's). Ours has a higher precision but a lower recall
+  (0.67 vs 0.91), hence a lower F1: it keeps the 0.5 threshold and balanced feedback labels, so it predicts churn more
+  cautiously than the paper's model.
 
 <p align="center">
-  <img src="assets/results_accuracy.png" width="900" alt="Left: test accuracy per round, Ours above FedAvg from round 5 and staying above about 0.91 to round 30. Right: best-validation global model test accuracy, overall 0.878 / 0.871 / 0.925 and on customers no client holds 0.705 / 0.704 / 0.833.">
+  <img src="assets/results_accuracy.png" width="900" alt="Left: test accuracy per round of all four methods; centralized training (50 epochs per round on the pooled client data) stays near 0.89, Ours rises above it from about round 13. Right: best-validation model test accuracy of FedAvg / DataGen / Ours / Centralized, overall 0.878 / 0.874 / 0.920 / 0.901 and on customers no client holds 0.708 / 0.708 / 0.822 / 0.768.">
 </p>
 
-**Ours stays ahead to the last round.** A client gets feedback in 68 % of its rounds (83–90 % from round 11 on;
-the first feedback is for round 4–6, client2 of seed 1 not before round 11). Test accuracy of Ours stays at 0.916 on
-average over rounds 13–30 (FedAvg 0.873), the best-validation rounds are late (27, 29, 23), and the last round's
-global model is as good as the picked one: 0.914 against FedAvg's 0.875 (better on 3/3 seeds, p = 0.04;
+**Ours stays ahead to the last round.** A client gets feedback in 70 % of its rounds (85–91 % from round 11 on;
+the first feedback is for round 5–7, client2 of seed 1 not before round 11). Test accuracy of Ours stays at 0.909 on
+average over rounds 13–30 (FedAvg 0.873), the best-validation rounds are 17, 21 and 29, and the last round's global
+model is close to the picked one: 0.912 against FedAvg's 0.872 (better on 3/3 seeds, p = 0.008;
 `python scripts/summarize.py --pick final`).
 
 **Label mix of the feedback.** Taking simply the m most confident mistakes, whatever their label, makes the global model
 oscillate. When it predicts too few churners, the mistakes are mostly churners (≈ 75 % of the feedback); every
 client then generates N rows, as many as its real data and mostly churners, and the next global model predicts too
 many churners (false positives jump from ≈ 20 to ≈ 500 in seed 1). Its mistakes are then mostly stayers (≈ 18 % churn),
-and it swings back, every round. Fixing the label mix of the top-m removes the swing. Label mixes tried during development (same runs otherwise, 3 seeds;
-only the half-per-label mix is kept in the code):
+and it swings back, every round. Fixing the label mix of the top-m removes the swing. Label mixes tried during development (same settings otherwise, 3 seeds,
+the earlier run; only the half-per-label mix is kept in the code):
 
 | label mix of the top-m | best-validation test | customers no client holds | last round | rounds 13–30: mean / std |
 | --- | ---: | ---: | ---: | ---: |

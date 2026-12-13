@@ -1,4 +1,4 @@
-"""Test accuracy of FedAvg / DataGen / Ours per seed and averaged, plus a paired t-test across seeds.
+"""Test accuracy of FedAvg / DataGen / Ours / Centralized per seed and averaged, plus a paired t-test across seeds.
 
 Which global model is reported (--pick):
   final    : the last round's global model
@@ -20,10 +20,10 @@ ap.add_argument("root", nargs="?", default="logs")
 ap.add_argument("--pick", choices=["final", "best-val", "best-test"], default="best-val")
 a = ap.parse_args()
 
-NAMES = {"fedavg": "FedAvg", "gen": "DataGen", "ours": "Ours"}
+NAMES = {"fedavg": "FedAvg", "gen": "DataGen", "ours": "Ours", "centralized": "Centralized"}
 rows = []
 for path in glob.glob(os.path.join(a.root, "*_s*", "summary_log.csv")):
-    m = re.fullmatch(r"(fedavg|gen|ours)_s(\d+)", os.path.basename(os.path.dirname(path)))
+    m = re.fullmatch(r"(fedavg|gen|ours|centralized)_s(\d+)", os.path.basename(os.path.dirname(path)))
     log = pd.read_csv(path).query("round > 0").reset_index(drop=True)
     if not m or not len(log):
         continue
@@ -46,7 +46,7 @@ print(acc.round(4).astype(str).add(" (r").add(rnd.astype(str)).add(")").to_strin
 print("Mean over seeds:")
 print(df.groupby("method").mean(numeric_only=True).drop(columns=["seed", "round"]).reindex(order).round(4).to_string(), "\n")
 acc = acc.dropna()
-for x, y in [("Ours", "FedAvg"), ("Ours", "DataGen"), ("DataGen", "FedAvg")]:
+for x, y in [("Ours", "FedAvg"), ("Ours", "DataGen"), ("Ours", "Centralized"), ("DataGen", "FedAvg")]:
     if {x, y} <= set(acc.columns) and len(acc) >= 2:
         d = acc[x] - acc[y]
         print(f"{x} - {y}: {d.mean():+.4f}  (paired t-test p={stats.ttest_rel(acc[x], acc[y]).pvalue:.3f}, "
